@@ -52,7 +52,7 @@ describe("clients waiting for an accountant", () => {
       name: "Prospect",
       createdBy: ceo.user._id,
       isSalesLead: true,
-      salesStage: "lead",
+      salesStage: "in_discussion",
       assignedTo: [mandu.user._id],
     });
 

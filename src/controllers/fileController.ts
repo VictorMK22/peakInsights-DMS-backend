@@ -1,7 +1,16 @@
 import { Request, Response } from "express";
 import { verifyFileToken } from "../utils/fileAccessToken";
-import { getSignedFileUrl } from "../services/s3Storage";
+import {
+  downloadFromS3,
+  getSignedFileUrl,
+  headObject,
+} from "../services/s3Storage";
 import { ensureStoredFile } from "../utils/missingFile";
+import {
+  buildSpreadsheetPreview,
+  isSpreadsheetFile,
+  MAX_SPREADSHEET_PREVIEW_BYTES,
+} from "../utils/spreadsheetPreview";
 
 /**
  * GET /api/files/:fileKey?token=...&exp=...
@@ -83,5 +92,78 @@ export const serveFile = async (req: Request, res: Response): Promise<void> => {
   } catch (err) {
     console.error("serveFile error:", err);
     res.status(500).json({ success: false });
+  }
+};
+
+/**
+ * GET /api/files/:fileKey/sheet?token=...&exp=...
+ *
+ * Spreadsheet preview for files that are only reachable through a signed
+ * file URL — task, email, helpdesk and report attachments, which have no
+ * Document record (so /documents/:id/preview can't be used). Browsers can't
+ * display .xlsx/.xls, so the file would just download; this returns the same
+ * bounded JSON preview the document preview endpoint produces.
+ *
+ * Authorised exactly like serveFile: the signed, expiring token (minted only
+ * after a real access check) is the credential, and it is verified BEFORE the
+ * storage is touched.
+ */
+export const serveSheetPreview = async (
+  req: Request,
+  res: Response,
+): Promise<void> => {
+  try {
+    const { fileKey } = req.params;
+    const { token, exp } = req.query as { token?: string; exp?: string };
+
+    if (
+      !fileKey ||
+      fileKey.includes("/") ||
+      fileKey.includes("\\") ||
+      fileKey.includes("..")
+    ) {
+      res
+        .status(400)
+        .json({ success: false, message: "Invalid file reference" });
+      return;
+    }
+
+    if (!verifyFileToken(fileKey, token ?? "", Number(exp))) {
+      res
+        .status(403)
+        .json({ success: false, message: "Invalid or expired file link" });
+      return;
+    }
+
+    if (!isSpreadsheetFile(undefined, fileKey)) {
+      res
+        .status(415)
+        .json({ success: false, message: "Not a spreadsheet file" });
+      return;
+    }
+
+    if (!(await ensureStoredFile(req, res, fileKey))) return;
+
+    const head = await headObject(fileKey);
+    if (head && head.size > MAX_SPREADSHEET_PREVIEW_BYTES) {
+      res.status(413).json({
+        success: false,
+        message: "This spreadsheet is too large to preview — download it instead.",
+      });
+      return;
+    }
+
+    const buffer = await downloadFromS3(fileKey);
+    const preview = await buildSpreadsheetPreview(buffer, fileKey);
+    res.setHeader("Cache-Control", "private, no-store");
+    res.json({
+      success: true,
+      type: "spreadsheet",
+      sheets: preview.sheets,
+      sheetsTruncated: preview.sheetsTruncated,
+    });
+  } catch (err) {
+    console.error("serveSheetPreview error:", err);
+    res.status(500).json({ success: false, message: "Could not preview file" });
   }
 };

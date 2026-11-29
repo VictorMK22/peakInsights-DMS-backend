@@ -65,6 +65,11 @@ import {
 import { ensureStoredFile } from "../utils/missingFile";
 import { extractTextContent } from "../utils/extractTextContent";
 import {
+  buildSpreadsheetPreview,
+  isSpreadsheetFile,
+  MAX_SPREADSHEET_PREVIEW_BYTES,
+} from "../utils/spreadsheetPreview";
+import {
   resolveFolderType,
   cloneDocumentRecord,
   canAccessFolder,
@@ -2198,6 +2203,31 @@ export const previewDocument = async (
         return;
       } catch (e) {
         console.error("mammoth failed, falling back:", e);
+      }
+    }
+
+    // Spreadsheets → bounded JSON (browsers can't display them: handing the
+    // raw URL to an <iframe> makes the browser download the file instead).
+    if (
+      isSpreadsheetFile(mimeType, doc.fileName ?? doc.fileKey) &&
+      (doc.fileSize ?? 0) <= MAX_SPREADSHEET_PREVIEW_BYTES
+    ) {
+      try {
+        const fileBuffer = await downloadFromS3(doc.fileKey);
+        const preview = await buildSpreadsheetPreview(
+          fileBuffer,
+          doc.fileName ?? doc.fileKey,
+        );
+        res.json({
+          success: true,
+          type: "spreadsheet",
+          sheets: preview.sheets,
+          sheetsTruncated: preview.sheetsTruncated,
+          url: buildSignedFileUrl(doc.fileKey),
+        });
+        return;
+      } catch (e) {
+        console.error("spreadsheet preview failed, falling back:", e);
       }
     }
 
