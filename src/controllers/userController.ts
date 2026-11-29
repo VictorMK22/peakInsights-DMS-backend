@@ -2,7 +2,10 @@ import { Response, NextFunction } from "express";
 import { User } from "../models/User";
 import { Department as DepartmentModel } from "../models/Department";
 import { isTechDepartmentName } from "../middleware/auth";
-import { getTeamMembers as getTeamMembersFor } from "../utils/team";
+import {
+  getTeamMembers as getTeamMembersFor,
+  listOrgTeams,
+} from "../utils/team";
 import { SupervisorMapping } from "../models/SupervisorMapping";
 import { DocumentModel } from "../models/Document";
 import { FolderModel } from "../models/Folder";
@@ -1117,6 +1120,24 @@ export const getInvitableUsers = async (
     res.json({ success: true, data: { users } });
   } catch (err) {
     console.error("getInvitableUsers error:", err);
+    res.status(500).json({ success: false });
+  }
+};
+
+// GET /users/teams — every team (role groups + departments) with its members.
+// CEO only: the CEO is part of every team, so they can pick any of them when
+// emailing or inviting. Everyone else gets an empty list and keeps using
+// /users/team-members.
+export const getOrgTeams = async (
+  req: AuthRequest,
+  res: Response,
+): Promise<void> => {
+  try {
+    const teams =
+      req.user!.role === "ceo" ? await listOrgTeams(req.user!.userId) : [];
+    res.json({ success: true, data: { teams } });
+  } catch (err) {
+    console.error("getOrgTeams error:", err);
     res.status(500).json({ success: false });
   }
 };

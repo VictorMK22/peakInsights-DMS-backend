@@ -99,6 +99,16 @@ export function getDefaultFromAddress(): string {
   );
 }
 
+/**
+ * The company-wide group address (a Zoho group that fans out to every
+ * member's mailbox). Announcements and "invite everyone" meeting emails go to
+ * this ONE address instead of one email per user. Override with
+ * COMPANY_GROUP_EMAIL; defaults to the shared address (peakinsights@<domain>).
+ */
+export function getCompanyGroupAddress(): string {
+  return process.env.COMPANY_GROUP_EMAIL?.trim() || getDefaultFromAddress();
+}
+
 let resendClient: Resend | null = null;
 
 function getClient(): Resend | null {

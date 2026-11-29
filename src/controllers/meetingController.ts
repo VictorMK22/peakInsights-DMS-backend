@@ -17,6 +17,7 @@ import {
   sendMeetingUpdatedEmail,
   sendMeetingPostponedEmail,
   sendMeetingCancelledEmail,
+  getCompanyGroupAddress,
 } from "../services/emailService";
 import {
   logMeetingActivity,
@@ -87,6 +88,34 @@ const isParticipant = (
 ) =>
   idOf(meeting.organizer) === userId ||
   meeting.attendees.some((a) => idOf(a.userId) === userId);
+
+/**
+ * An organization-wide meeting is emailed ONCE, to the company group address
+ * (the group delivers it to every member), instead of one email per user.
+ * Individually-addressed recipients that aren't system users — external
+ * attendees — are kept as they are. The group copy carries no personal
+ * Accept/Decline link (it isn't addressed to one person); members answer from
+ * the "View & Respond" link or inside the app.
+ */
+const collapseToGroup = <
+  T extends { toEmail: string; toName: string; isExternal: boolean },
+>(
+  organizationWide: boolean | undefined,
+  recipients: T[],
+): T[] => {
+  const group = getCompanyGroupAddress();
+  if (!organizationWide || !group) return recipients;
+  return [
+    {
+      toEmail: group,
+      toName: "everyone",
+      isExternal: false,
+      isNew: false,
+      actor: undefined,
+    } as unknown as T,
+    ...recipients.filter((r) => r.isExternal),
+  ];
+};
 
 /**
  * Resolves the final, deduplicated set of attendee user IDs an
@@ -338,7 +367,7 @@ export const createMeeting = async (
       })
         .select("name email")
         .lean();
-      const recipients = [
+      const recipients = collapseToGroup(organizationWide, [
         ...invitedUsers
           .filter((u) => u.email)
           .map((u) => ({
@@ -353,7 +382,7 @@ export const createMeeting = async (
           isExternal: true,
           actor: { kind: "external", email: e.email } as RsvpTokenActor,
         })),
-      ];
+      ]);
       await Promise.all(
         recipients.map((r) =>
           sendMeetingInviteEmail({
@@ -368,7 +397,9 @@ export const createMeeting = async (
             meetingLink,
             isRecurring: Boolean(isSeries),
             isExternal: r.isExternal,
-            rsvpToken: safeRsvpToken(String(firstMeeting._id), r.actor),
+            rsvpToken: r.actor
+              ? safeRsvpToken(String(firstMeeting._id), r.actor)
+              : undefined,
           }),
         ),
       );
@@ -1033,7 +1064,7 @@ export const updateMeeting = async (
       const invitedUsers = await User.find({ _id: { $in: notifyIds } })
         .select("name email")
         .lean();
-      const recipients = [
+      const recipients = collapseToGroup(meeting.organizationWide, [
         ...invitedUsers
           .filter((u) => u.email)
           .map((u) => ({
@@ -1052,7 +1083,7 @@ export const updateMeeting = async (
           isNew: false,
           actor: { kind: "external", email: e.email } as RsvpTokenActor,
         })),
-      ];
+      ]);
       await Promise.all(
         recipients.map((r) => {
           const email = {
@@ -1073,7 +1104,9 @@ export const updateMeeting = async (
             return sendMeetingInviteEmail({
               ...email,
               isRecurring: meeting.isRecurringInstance,
-              rsvpToken: safeRsvpToken(String(meeting._id), r.actor),
+              rsvpToken: r.actor
+                ? safeRsvpToken(String(meeting._id), r.actor)
+                : undefined,
             });
           }
           // Everyone's answer was just cleared when the time moved, so
@@ -1081,9 +1114,10 @@ export const updateMeeting = async (
           // detail-only edit nobody's answer changed — no buttons.
           return sendMeetingUpdatedEmail({
             ...email,
-            rsvpToken: timeChanged
-              ? safeRsvpToken(String(meeting._id), r.actor)
-              : undefined,
+            rsvpToken:
+              timeChanged && r.actor
+                ? safeRsvpToken(String(meeting._id), r.actor)
+                : undefined,
           });
         }),
       );
@@ -1318,7 +1352,7 @@ export const postponeMeeting = async (
       const invitedUsers = await User.find({ _id: { $in: notifyIds } })
         .select("name email")
         .lean();
-      const recipients = [
+      const recipients = collapseToGroup(meeting.organizationWide, [
         ...invitedUsers
           .filter((u) => u.email)
           .map((u) => ({
@@ -1331,7 +1365,7 @@ export const postponeMeeting = async (
           toName: e.name ?? e.email,
           isExternal: true,
         })),
-      ];
+      ]);
       await Promise.all(
         recipients.map((r) =>
           sendMeetingPostponedEmail({
@@ -1477,15 +1511,20 @@ export const cancelMeeting = async (
       const invitedUsers = await User.find({ _id: { $in: notifyIds } })
         .select("name email")
         .lean();
-      const recipients = [
+      const recipients = collapseToGroup(meeting.organizationWide, [
         ...invitedUsers
           .filter((u) => u.email)
-          .map((u) => ({ toEmail: u.email as string, toName: u.name })),
+          .map((u) => ({
+            toEmail: u.email as string,
+            toName: u.name,
+            isExternal: false,
+          })),
         ...meeting.externalAttendees.map((e) => ({
           toEmail: e.email,
           toName: e.name ?? e.email,
+          isExternal: true,
         })),
-      ];
+      ]);
       await Promise.all(
         recipients.map((r) =>
           sendMeetingCancelledEmail({

@@ -8,6 +8,7 @@ import {
   downloadClientImportTemplate,
   getClients,
   getClientsGrouped,
+  getAwaitingBySales,
   getClient,
   updateClient,
   deleteClient,
@@ -20,6 +21,7 @@ import {
   sendClientEmail,
   syncClientEmails,
   deleteClientEmail,
+  updateClientEmailAddresses,
   getClientDocuments,
   getAssignableEmployees,
 } from "../controllers/clientController";
@@ -97,6 +99,7 @@ router.use(authenticate);
 // Static routes BEFORE /:id
 router.get("/employees", getAssignableEmployees);
 router.get("/grouped", getClientsGrouped);
+router.get("/awaiting-by-sales", getAwaitingBySales);
 router.get("/awaiting-allocation", getAwaitingAllocation);
 router.post("/bulk-assign", bulkAssignClients);
 router.get("/import/template", downloadClientImportTemplate);
@@ -108,6 +111,7 @@ router.get("/", getClients);
 router.post("/", createClient);
 router.get("/:id", getClient);
 router.put("/:id", updateClient);
+router.put("/:id/email-addresses", updateClientEmailAddresses);
 router.delete("/:id", deleteClient);
 
 // Assignment

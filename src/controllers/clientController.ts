@@ -616,6 +616,57 @@ const checkAssignee = (
   return { condition: { assignedTo: id }, id };
 };
 
+// ── Won clients still waiting for an accountant ─────────────────
+// The CEO's "Unassigned" view. A client is waiting when it is won (or an
+// existing client) and has no primary accountant and nobody on it who can
+// serve it. Its sales owner is the sales person on it — or, failing that, the
+// one who created it — and is who the CEO chases, so the list is split by them.
+const awaitingBase = async (): Promise<Record<string, unknown>> => {
+  const [accountants, supervisorIds] = await Promise.all([
+    User.find({ role: "accountant" }).select("_id").lean(),
+    getAccountantSupervisorIds(),
+  ]);
+  const serving = [
+    ...accountants.map((a) => a._id),
+    ...[...supervisorIds].map((id) => new mongoose.Types.ObjectId(id)),
+  ];
+  return {
+    allocatedAccountant: null,
+    assignedTo: { $nin: serving },
+    $or: [{ isSalesLead: { $ne: true } }, { salesStage: "won" }],
+  };
+};
+
+/**
+ * `?awaiting=` → a Mongo condition: "all" (every waiting client), a sales
+ * person's id (the ones they own), or "none" (waiting clients with no sales
+ * owner, e.g. existing clients the CEO added).
+ */
+const awaitingCondition = async (
+  raw: string,
+): Promise<Record<string, unknown> | { error: string }> => {
+  const salesIds = (
+    await User.find({ role: "sales_person" }).select("_id").lean()
+  ).map((u) => u._id);
+  const base = await awaitingBase();
+  if (raw === "all") return base;
+  if (raw === "none")
+    return withCondition(base, {
+      assignedTo: { $nin: salesIds },
+      createdBy: { $nin: salesIds },
+    });
+  if (!/^[a-f\d]{24}$/i.test(raw)) return { error: "Invalid sales person" };
+  const id = new mongoose.Types.ObjectId(raw);
+  const others = salesIds.filter((s) => !s.equals(id));
+  // Theirs: they are on it, or they created it and no other sales person is.
+  return withCondition(base, {
+    $or: [
+      { assignedTo: id },
+      { createdBy: id, assignedTo: { $nin: others } },
+    ],
+  });
+};
+
 const CLIENT_LIST_POPULATE = [
   { path: "assignedTo", select: "name email role profilePicture" },
   { path: "allocatedAccountant", select: "name email" },
@@ -715,6 +766,31 @@ export const getClients = async (req: AuthRequest, res: Response) => {
       picked.id ?? uid,
     );
     if (picked.condition) filter = withCondition(filter, picked.condition);
+
+    // ?serving=assigned — won / existing clients that are NOT waiting for an
+    // accountant: exactly the other half of ?awaiting=all.
+    if ((req.query as Record<string, string>).serving === "assigned") {
+      filter = withCondition(filter, {
+        $or: [{ isSalesLead: { $ne: true } }, { salesStage: "won" }],
+      });
+      filter = withCondition(filter, { $nor: [await awaitingBase()] });
+    }
+
+    // ?awaiting=all|none|<salesPersonId> — won clients still waiting for an
+    // accountant (CEO only).
+    const awaiting = (req.query as Record<string, string>).awaiting;
+    if (awaiting) {
+      if (owners) {
+        res.status(403).json({ success: false, message: "Access denied" });
+        return;
+      }
+      const cond = await awaitingCondition(awaiting);
+      if ("error" in cond) {
+        res.status(400).json({ success: false, message: cond.error });
+        return;
+      }
+      filter = withCondition(filter, cond);
+    }
 
     const [ids, total] = await Promise.all([
       sortedClientIds(filter, (pageNo - 1) * pageSize, pageSize),
@@ -884,6 +960,62 @@ export const getClientsGrouped = async (req: AuthRequest, res: Response) => {
   }
 };
 
+// GET /clients/awaiting-by-sales — how many won clients each sales person
+// still has waiting for an accountant (CEO only). Drives the "Unassigned"
+// picker. Takes ?search= like the lists do. `noOwner` counts waiting clients
+// with no sales person (existing clients the CEO added), so the numbers always
+// add up to `total`.
+export const getAwaitingBySales = async (req: AuthRequest, res: Response) => {
+  try {
+    if (!isCEO(req)) {
+      res.status(403).json({ success: false, message: "Access denied" });
+      return;
+    }
+    const uid = new mongoose.Types.ObjectId(req.user!.userId);
+    const query = { tab: "won", search: (req.query.search as string) ?? "" };
+    const filter = withCondition(
+      buildClientListFilter(query, uid, null),
+      await awaitingBase(),
+    );
+    const [clients, sales] = await Promise.all([
+      ClientModel.find(filter).select("assignedTo createdBy").lean(),
+      User.find({ role: "sales_person" })
+        .select("name email role isActive")
+        .sort({ name: 1 })
+        .lean(),
+    ]);
+    const salesIds = new Set(sales.map((u) => String(u._id)));
+    const counts = new Map<string, number>();
+    let noOwner = 0;
+    for (const c of clients) {
+      const owners = [
+        ...new Set((c.assignedTo ?? []).map(String).filter((id) => salesIds.has(id))),
+      ];
+      if (owners.length === 0 && c.createdBy && salesIds.has(String(c.createdBy)))
+        owners.push(String(c.createdBy));
+      if (owners.length === 0) noOwner++;
+      owners.forEach((id) => counts.set(id, (counts.get(id) ?? 0) + 1));
+    }
+    res.json({
+      success: true,
+      data: {
+        total: clients.length,
+        noOwner,
+        // Every active sales person is listed (0 if nothing is waiting);
+        // a former one only while they still have clients waiting.
+        groups: sales
+          .filter((u) => u.isActive || counts.has(String(u._id)))
+          .map((u) => ({ user: u, total: counts.get(String(u._id)) ?? 0 })),
+      },
+    });
+    return;
+  } catch (err) {
+    console.error("getAwaitingBySales error:", err);
+    res.status(500).json({ success: false });
+    return;
+  }
+};
+
 export const getClient = async (req: AuthRequest, res: Response) => {
   try {
     const ok = await canAccess(req.params.id, req.user!.userId, req.user!.role);
@@ -982,6 +1114,108 @@ export const updateClient = async (req: AuthRequest, res: Response) => {
         category: "client",
         action: "client_updated",
         summary: `Updated client details: ${Object.keys(changes).join(", ")}`,
+        details: { changes },
+      });
+    res.json({ success: true, data: { client } });
+    return;
+  } catch (err) {
+    res.status(500).json({ success: false });
+    return;
+  }
+};
+
+// PUT /clients/:id/email-addresses — edit the extra email addresses held for a
+// client (and the label on the main one). Open to the CEO, the sales owner
+// while the client is still a prospect, and the assigned accountants once it
+// is won / existing — the accountant serving the client is the one who learns
+// about a new contact (a manager, HR, finance…), which updateClient doesn't
+// let them record. The main email itself is left alone.
+export const updateClientEmailAddresses = async (
+  req: AuthRequest,
+  res: Response,
+) => {
+  try {
+    const before = await ClientModel.findById(req.params.id)
+      .select(
+        "name email emailLabel additionalEmails assignedTo isSalesLead salesStage allocatedAccountant",
+      )
+      .lean();
+    if (!before) return res.status(404).json({ success: false });
+
+    // Who may change a client's email addresses:
+    //   CEO                                   → always
+    //   won / existing client                 → its assigned accountants
+    //   prospect (not yet won)                → the sales person who owns it
+    // Nobody else — not tech, supervisors, or a sales person once the client
+    // is won (it is then served by accountants only).
+    const userId = req.user!.userId;
+    const role = req.user!.role;
+    const isAssigned = (before.assignedTo ?? []).some(
+      (id) => id.toString() === userId,
+    );
+    const prospect = !!before.isSalesLead && before.salesStage !== "won";
+    const allowed =
+      role === "ceo" ||
+      (prospect
+        ? role === "sales_person" && isAssigned
+        : role === "accountant" &&
+          (isAssigned || before.allocatedAccountant?.toString() === userId));
+    if (!allowed)
+      return res.status(403).json({
+        success: false,
+        message: prospect
+          ? "Only the CEO or the sales person who owns this prospect can edit its email addresses"
+          : "Only the CEO or the accountants assigned to this client can edit its email addresses",
+      });
+
+    const set: Record<string, unknown> = {};
+    if (req.body.additionalEmails !== undefined) {
+      const extra = normalizeAdditionalEmails(
+        req.body.additionalEmails,
+        before.email,
+      );
+      if (extra.error)
+        return res.status(400).json({ success: false, message: extra.error });
+      set.additionalEmails = extra.value;
+    }
+    if (req.body.emailLabel !== undefined)
+      set.emailLabel = String(req.body.emailLabel ?? "")
+        .trim()
+        .slice(0, 40);
+    if (Object.keys(set).length === 0)
+      return res
+        .status(400)
+        .json({ success: false, message: "Nothing to update" });
+
+    const client = await ClientModel.findByIdAndUpdate(
+      req.params.id,
+      { $set: set },
+      { new: true, runValidators: true },
+    ).populate("assignedTo", "name email role profilePicture");
+    if (!client) return res.status(404).json({ success: false });
+
+    const list = (v: unknown) =>
+      ((v as { label: string; email: string }[] | undefined) ?? [])
+        .map((a) => `${a.label}: ${a.email}`)
+        .join(", ");
+    const changes: Record<string, { from: unknown; to: unknown }> = {};
+    if (list(before.additionalEmails) !== list(client.additionalEmails))
+      changes.additionalEmails = {
+        from: list(before.additionalEmails),
+        to: list(client.additionalEmails),
+      };
+    if ((before.emailLabel ?? "") !== (client.emailLabel ?? ""))
+      changes.emailLabel = {
+        from: before.emailLabel ?? "",
+        to: client.emailLabel ?? "",
+      };
+    if (Object.keys(changes).length > 0)
+      await logClientActivity(req, {
+        clientId: client._id as mongoose.Types.ObjectId,
+        clientName: client.name,
+        category: "client",
+        action: "client_updated",
+        summary: `Updated client email addresses`,
         details: { changes },
       });
     res.json({ success: true, data: { client } });
@@ -1715,7 +1949,27 @@ export const updateClientStage = async (req: AuthRequest, res: Response) => {
     const justWon = stage === "won" && client.salesStage !== "won";
     const prevStage = client.salesStage;
     client.salesStage = stage;
-    if (justWon) client.wonAt = new Date();
+    if (justWon) {
+      client.wonAt = new Date();
+      // A won client is served by accountants only. If one is already on it,
+      // the sales owner comes off straight away instead of lingering until the
+      // next re-allocation.
+      if (client.assignedTo.length > 0) {
+        const team = await User.find({ _id: { $in: client.assignedTo } })
+          .select("role")
+          .lean();
+        const salesIds = new Set(
+          team.filter((u) => u.role === "sales_person").map((u) => String(u._id)),
+        );
+        const hasServer =
+          !!client.allocatedAccountant ||
+          team.some((u) => u.role === "accountant" || u.role === "supervisor");
+        if (hasServer && salesIds.size > 0)
+          client.assignedTo = client.assignedTo.filter(
+            (id) => !salesIds.has(String(id)),
+          );
+      }
+    }
     client.salesStageHistory.push({
       stage,
       note: note?.trim() || undefined,

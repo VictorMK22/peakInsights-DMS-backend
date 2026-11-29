@@ -25,7 +25,7 @@ import { User } from "../models/User";
 import { EmailLog } from "../models/EmailLog";
 import { sendDirectUserEmail } from "../services/emailService";
 import { syncMyMailbox } from "../services/emailSyncService";
-import { getTeamMembers } from "../utils/team";
+import { getTeamMembers, getUsersForTeamKeys } from "../utils/team";
 import {
   idOf,
   isThreadParticipant,
@@ -1193,6 +1193,25 @@ const parseRecipientIds = (raw: unknown): string[] => {
   return [...new Set(ids)];
 };
 
+/** A list of plain strings arriving as a JSON array, repeated field, or CSV. */
+const parseStringList = (raw: unknown): string[] => {
+  let list: unknown = raw;
+  if (typeof raw === "string") {
+    const t = raw.trim();
+    if (t.startsWith("[")) {
+      try {
+        list = JSON.parse(t);
+      } catch {
+        list = [];
+      }
+    } else {
+      list = t.split(",");
+    }
+  }
+  if (!Array.isArray(list)) return [];
+  return [...new Set(list.map((v) => String(v).trim()).filter(Boolean))];
+};
+
 export const sendToSelected = async (
   req: AuthRequest,
   res: Response,
@@ -1213,9 +1232,16 @@ export const sendToSelected = async (
 
     const audience: "selected" | "team" =
       (req as any)._groupAudience === "team" ? "team" : "selected";
+    // The CEO belongs to every team, so they can pick any role group or
+    // department (teamKeys). Everyone else emails their own team.
+    const teamKeys = parseStringList(req.body?.teamKeys ?? req.body?.["teamKeys[]"]);
+    const useOrgTeams =
+      audience === "team" && req.user!.role === "ceo" && teamKeys.length > 0;
     const recipientIds =
       audience === "team"
-        ? (await getTeamMembers(senderId)).map((u) => String(u._id))
+        ? useOrgTeams
+          ? (await getUsersForTeamKeys(teamKeys, senderId)).map((u) => u._id)
+          : (await getTeamMembers(senderId)).map((u) => String(u._id))
         : parseRecipientIds(
             req.body?.recipientIds ?? req.body?.["recipientIds[]"],
           ).filter((id) => id !== senderId);

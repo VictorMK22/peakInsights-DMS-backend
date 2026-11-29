@@ -1,6 +1,10 @@
 import mongoose from "mongoose";
 import { EmailLog, IEmailAttachment } from "../models/EmailLog";
-import { getDefaultFromAddress, sendDirectUserEmail } from "./emailService";
+import {
+  getCompanyGroupAddress,
+  getDefaultFromAddress,
+  sendDirectUserEmail,
+} from "./emailService";
 import { AuditLog } from "../models/AuditLog";
 import { MailAttachment } from "./emailAttachmentService";
 import { addThreadParticipants } from "./emailThreadService";
@@ -217,30 +221,33 @@ export async function sendBroadcastEmail({
   let failed = 0;
   let firstError: string | undefined;
 
-  // Anchor address for the visible "To:" — recipients are all BCC'd.
-  const anchor = senderEmail || getDefaultFromAddress();
-
-  for (let i = 0; i < recipients.length; i += BROADCAST_BATCH_SIZE) {
-    const batch = recipients.slice(i, i + BROADCAST_BATCH_SIZE);
-    const ids = batch.map((r) => r._id);
+  // "Everyone" goes out as ONE email to the company group address — the
+  // group fans it out to every member's mailbox — instead of one email per
+  // user. The per-recipient EmailLog rows above stay so each person still has
+  // their own in-app copy, read state and private reply thread.
+  const groupAddress = audience === "everyone" ? getCompanyGroupAddress() : "";
+  if (groupAddress) {
+    const ids = recipients.map((r) => r._id);
     try {
       const result = await sendDirectUserEmail({
-        toEmail: anchor,
-        bccEmails: batch.map((r) => r.email),
+        toEmail: groupAddress,
         fromName: senderName,
         fromEmail: senderEmail,
         subject,
         body,
         attachments: mailAttachments,
-        // Only company-wide sends read as an "Announcement"; a hand-picked
-        // group gets a normal email that shows who it is from.
-        broadcast: audience === "everyone",
+        broadcast: true,
       });
       await EmailLog.updateMany(
         { broadcastId, receiverId: { $in: ids } },
-        { status: "sent", sentAt: new Date(), messageId: result?.messageId },
+        {
+          status: "sent",
+          sentAt: new Date(),
+          messageId: result?.messageId,
+          toAddresses: [groupAddress],
+        },
       );
-      sent += batch.length;
+      sent = recipients.length;
     } catch (err: any) {
       const reason = err?.message || "Unknown email error";
       firstError ??= reason;
@@ -248,7 +255,42 @@ export async function sendBroadcastEmail({
         { broadcastId, receiverId: { $in: ids } },
         { status: "failed", error: reason },
       );
-      failed += batch.length;
+      failed = recipients.length;
+    }
+  } else {
+    // Hand-picked groups and teams: one BCC email per batch, so addresses
+    // aren't exposed.
+    // Anchor address for the visible "To:" — recipients are all BCC'd.
+    const anchor = senderEmail || getDefaultFromAddress();
+
+    for (let i = 0; i < recipients.length; i += BROADCAST_BATCH_SIZE) {
+      const batch = recipients.slice(i, i + BROADCAST_BATCH_SIZE);
+      const ids = batch.map((r) => r._id);
+      try {
+        const result = await sendDirectUserEmail({
+          toEmail: anchor,
+          bccEmails: batch.map((r) => r.email),
+          fromName: senderName,
+          fromEmail: senderEmail,
+          subject,
+          body,
+          attachments: mailAttachments,
+          broadcast: false,
+        });
+        await EmailLog.updateMany(
+          { broadcastId, receiverId: { $in: ids } },
+          { status: "sent", sentAt: new Date(), messageId: result?.messageId },
+        );
+        sent += batch.length;
+      } catch (err: any) {
+        const reason = err?.message || "Unknown email error";
+        firstError ??= reason;
+        await EmailLog.updateMany(
+          { broadcastId, receiverId: { $in: ids } },
+          { status: "failed", error: reason },
+        );
+        failed += batch.length;
+      }
     }
   }
 
