@@ -22,6 +22,7 @@ import { getAccountantSupervisorIds } from "../utils/accountantSupervisors";
 import mongoose, { PipelineStage } from "mongoose";
 import { logClientActivity } from "../utils/clientAudit";
 import { loadMailAttachments } from "../services/emailAttachmentService";
+import { reportDeliveryFailure } from "../services/errorReportService";
 import { clientLabel } from "../utils/clientLabel";
 import {
   allClientAddresses,
@@ -2279,6 +2280,13 @@ export const sendClientEmail = async (req: AuthRequest, res: Response) => {
       });
     } catch (mailErr) {
       console.error("Client email delivery failed (record saved):", mailErr);
+      reportDeliveryFailure({
+        channel: "email",
+        route: "POST /clients/:id/emails/send",
+        error: mailErr,
+        requestId: res.locals["requestId"],
+        user: { id: req.user!.userId, role: req.user!.role },
+      });
       // Reflect the real delivery outcome so the supervisor/CEO viewing
       // this thread aren't shown "sent" for an email the client never got.
       record.status = "failed";
@@ -2372,6 +2380,13 @@ export const resendClientEmail = async (req: AuthRequest, res: Response) => {
       });
     } catch (mailErr: any) {
       console.error("Client email resend failed:", mailErr);
+      reportDeliveryFailure({
+        channel: "email",
+        route: "POST /clients/:id/emails/:id/resend",
+        error: mailErr,
+        requestId: res.locals["requestId"],
+        user: { id: req.user!.userId, role: req.user!.role },
+      });
       failureReason = mailErr?.message || "Unknown email error";
     }
 

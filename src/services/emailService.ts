@@ -152,6 +152,15 @@ const APP_URL = process.env.FRONTEND_URL ?? "http://localhost:5173";
 // Served from the frontend's /public folder (public/peakinsights-logo.png).
 const LOGO_URL = `${APP_URL.replace(/\/+$/, "")}/peakinsights-logo.png`;
 
+/** "a@x.com, b@y.com" -> ["a@x.com", "b@y.com"]; a single address stays a string. */
+function splitRecipients(to: string): string | string[] {
+  if (!to.includes(",")) return to.trim();
+  return to
+    .split(",")
+    .map((e) => e.trim())
+    .filter(Boolean);
+}
+
 /** Send a single email. Never throws unless `throwOnError` — logs on failure. */
 async function send(
   to: string,
@@ -199,7 +208,10 @@ async function send(
     const { data, error } = await client.emails.send(
       {
       from: buildFrom(opts?.fromName, opts?.fromAddress),
-      to,
+      // Callers may pass several recipients as one comma-separated string
+      // (e.g. a client with multiple addresses). Resend rejects that as an
+      // invalid `to`, so split it into the array form it expects.
+      to: splitRecipients(to),
       cc: opts?.cc?.length ? opts.cc : undefined,
       bcc: opts?.bcc?.length ? opts.bcc : undefined,
       subject,

@@ -1,4 +1,5 @@
 import { Response, NextFunction } from "express";
+import { reportDeliveryFailure } from "../services/errorReportService";
 import mongoose from "mongoose";
 import { AuthRequest } from "../types/auth";
 
@@ -334,6 +335,13 @@ export const sendEmailDirect = async (
       delivered = false;
       failureReason = err?.message || "Unknown email error";
       console.error("Email send failed:", err);
+      reportDeliveryFailure({
+        channel: "email",
+        route: "POST /emails/send",
+        error: err,
+        requestId: res.locals["requestId"],
+        user: { id: req.user!.userId, role: req.user!.role },
+      });
     }
 
     return res.json({
@@ -846,6 +854,13 @@ export const retryEmail = async (
         return;
       } catch (sendErr: any) {
         const reason = sendErr?.message || "Unknown email error";
+        reportDeliveryFailure({
+          channel: "email",
+          route: "POST /emails/:id/retry",
+          error: sendErr,
+          requestId: res.locals["requestId"],
+          user: { id: req.user!.userId, role: req.user!.role },
+        });
         await EmailLog.updateMany(
           { _id: { $in: failedCopies.map((c) => c._id) } },
           { error: reason },
@@ -870,6 +885,13 @@ export const retryEmail = async (
       });
     } catch (sendErr: any) {
       const reason = sendErr?.message || "Unknown email error";
+      reportDeliveryFailure({
+        channel: "email",
+        route: "POST /emails/:id/retry",
+        error: sendErr,
+        requestId: res.locals["requestId"],
+        user: { id: req.user!.userId, role: req.user!.role },
+      });
       await EmailLog.findByIdAndUpdate(id, { error: reason });
       return res.status(502).json({
         success: false,
@@ -1138,6 +1160,14 @@ export const sendBroadcast = async (
       supervisorId: sender?.supervisorId,
     });
 
+    if (result.failed > 0)
+      reportDeliveryFailure({
+        channel: "email",
+        route: `${req.method} /emails/broadcast`,
+        reason: result.firstError ?? "Some recipients failed",
+        requestId: res.locals["requestId"],
+        user: { id: req.user!.userId, role: req.user!.role },
+      });
     const allFailed = result.sent === 0;
     return res.json({
       success: true,
@@ -1322,6 +1352,14 @@ export const sendToSelected = async (
       supervisorId: sender?.supervisorId,
     });
 
+    if (result.failed > 0)
+      reportDeliveryFailure({
+        channel: "email",
+        route: `${req.method} /emails/broadcast`,
+        reason: result.firstError ?? "Some recipients failed",
+        requestId: res.locals["requestId"],
+        user: { id: req.user!.userId, role: req.user!.role },
+      });
     const allFailed = result.sent === 0;
     return res.json({
       success: true,

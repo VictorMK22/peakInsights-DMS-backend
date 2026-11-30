@@ -1,5 +1,6 @@
 import { Request, Response } from "express";
 import { logClientActivity } from "../utils/clientAudit";
+import { reportDeliveryFailure } from "../services/errorReportService";
 import { AuthRequest } from "../types/auth";
 import { canAccess } from "./clientController";
 import { ClientModel } from "../models/Client";
@@ -67,6 +68,14 @@ export const sendClientWhatsappMessage = async (
       .json({ success: false, message: "Message body is required" });
 
   const result = await sendWhatsappTextMessage(client.phone, body.trim());
+  if (!result.ok)
+    reportDeliveryFailure({
+      channel: "whatsapp",
+      route: "POST /clients/:id/whatsapp/send",
+      reason: result.error,
+      requestId: res.locals["requestId"],
+      user: { id: req.user!.userId, role: req.user!.role },
+    });
 
   const record = await ClientWhatsappMessageModel.create({
     clientId: req.params.id,
@@ -230,6 +239,14 @@ export const resendClientWhatsappMessage = async (
   }
 
   const result = await sendWhatsappTextMessage(client.phone, message.body);
+  if (!result.ok)
+    reportDeliveryFailure({
+      channel: "whatsapp",
+      route: "POST /clients/:id/whatsapp/:id/resend",
+      reason: result.error,
+      requestId: res.locals["requestId"],
+      user: { id: req.user!.userId, role: req.user!.role },
+    });
 
   message.waMessageId = result.waMessageId;
   message.waStatus = result.ok ? "sent" : "failed";

@@ -512,6 +512,43 @@ export const scheduleErrorReport = (input: ReportErrorInput): void => {
   }
 };
 
+/**
+ * Delivery failures (an email or WhatsApp message that the provider refused)
+ * are caught by the controllers so the record is kept and the person can
+ * Resend. They answer 2xx, so the 5xx hook in requestContext never sees them
+ * and the tech supervisor was never told. Call this from those catch blocks.
+ * Deduplicated by reason + route like any other error; severity "medium".
+ */
+export const reportDeliveryFailure = (input: {
+  channel: "email" | "whatsapp";
+  /** Where it happened, e.g. "POST /clients/:id/emails/send". */
+  route: string;
+  error?: unknown;
+  reason?: string;
+  subject?: string;
+  requestId?: string;
+  user?: { id?: string; role?: string; email?: string };
+}): void => {
+  try {
+    const reason =
+      input.reason ??
+      (input.error instanceof Error ? input.error.message : String(input.error ?? "Unknown error"));
+    const [method, ...rest] = input.route.split(" ");
+    scheduleErrorReport({
+      source: "server",
+      error: input.error instanceof Error ? input.error : undefined,
+      message: reason,
+      title: `${input.channel === "email" ? "Email" : "WhatsApp"} delivery failed (${input.route}): ${reason}`.slice(0, 200),
+      severity: "medium",
+      context: { method, route: rest.join(" "), kind: "delivery-failure" },
+      requestId: input.requestId,
+      user: input.user,
+    });
+  } catch {
+    /* reporting must never break the request */
+  }
+};
+
 // ── Process-level safety net ─────────────────────────────────────
 
 const INSTALLED = Symbol.for("peakinsights.processErrorHandlers");
