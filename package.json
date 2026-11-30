@@ -44,6 +44,7 @@
     "socket.io": "^4.8.3",
     "uuid": "^9.0.1",
     "ws": "^8.20.0",
+    "word-extractor": "^1.0.4",
     "xlsx": "^0.18.5",
     "y-protocols": "^1.0.7",
     "y-websocket": "^3.0.0",

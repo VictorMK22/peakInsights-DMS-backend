@@ -1,3 +1,4 @@
+import { OFFICE_PREVIEW_EXT, officeToHtml } from "../utils/officePreview";
 import { Request, Response } from "express";
 import { verifyFileToken } from "../utils/fileAccessToken";
 import {
@@ -171,13 +172,13 @@ export const serveSheetPreview = async (
 /**
  * GET /api/files/:fileKey/html?token=...&exp=...
  *
- * Word (.docx) preview for attachments that only have a signed file URL
+ * Word / PowerPoint (.docx .doc .pptx .ppt) preview for attachments that only have a signed file URL
  * (email / task / helpdesk attachments). Converts with mammoth, exactly like
  * /documents/:id/preview does. Same credential as serveFile: the signed,
  * expiring token, verified before storage is touched. The frontend
  * sanitises the HTML before rendering it.
  */
-export const serveDocxPreview = async (
+export const serveOfficePreview = async (
   req: Request,
   res: Response,
 ): Promise<void> => {
@@ -226,7 +227,7 @@ export const serveDocxPreview = async (
     res.setHeader("Cache-Control", "private, no-store");
     res.json({ success: true, type: "html", html: result.value });
   } catch (err) {
-    console.error("serveDocxPreview error:", err);
+    console.error("serveOfficePreview error:", err);
     res.status(500).json({ success: false, message: "Could not preview file" });
   }
 };

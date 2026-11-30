@@ -35,6 +35,7 @@
  * Everything performance/collaboration-related belongs to Tasks.
  */
 
+import { OFFICE_PREVIEW_EXT, officeToHtml } from "../utils/officePreview";
 import { Response, NextFunction } from "express";
 import { AuthRequest } from "../types/auth";
 import { DocumentModel } from "../models/Document";
@@ -2242,8 +2243,8 @@ export const previewDocument = async (
     const mimeType = doc.fileType;
 
     // DOCX → HTML via mammoth (no LibreOffice)
-    const isDocx =
-      mimeType.includes("wordprocessingml") || mimeType.includes("msword");
+    // (.doc is not handled by mammoth — it goes through the office preview below)
+    const isDocx = mimeType.includes("wordprocessingml");
     if (isDocx) {
       try {
         const fileBuffer = await downloadFromS3(doc.fileKey);
@@ -2258,6 +2259,31 @@ export const previewDocument = async (
         return;
       } catch (e) {
         console.error("mammoth failed, falling back:", e);
+      }
+    }
+
+    // Legacy Word (.doc) and PowerPoint (.ppt/.pptx) → text-only HTML preview
+    // (pure JS; no LibreOffice on the serverless runtime). Falls through to the
+    // download fallback below if conversion fails.
+    const officeName = doc.fileName ?? doc.fileKey;
+    if (
+      OFFICE_PREVIEW_EXT.test(officeName) &&
+      (doc.fileSize ?? 0) <= 25 * 1024 * 1024
+    ) {
+      try {
+        const fileBuffer = await downloadFromS3(doc.fileKey);
+        const html = await officeToHtml(fileBuffer, officeName);
+        if (html) {
+          res.json({
+            success: true,
+            type: "html",
+            html,
+            url: buildSignedFileUrl(doc.fileKey),
+          });
+          return;
+        }
+      } catch (e) {
+        console.error("office preview failed, falling back:", e);
       }
     }
 
