@@ -1,5 +1,9 @@
 import crypto from "crypto";
-import { bodyHasInlineImageRefs } from "./emailAttachmentService";
+import {
+  bodyHasInlineImageRefs,
+  hasUnresolvedInlineImages,
+  planSyncedAttachments,
+} from "./emailAttachmentService";
 import {
   EmailIntegrationModel,
   IEmailIntegration,
@@ -19,10 +23,14 @@ import {
   getMessageContent,
   listMessageAttachments,
   downloadAttachment,
+  downloadInlineImage,
   ZohoMessageSummary,
 } from "./zohoMailService";
 
 const MAX_SYNCED_ATTACHMENTS = 10;
+// Images embedded in the body (signatures etc.) have their own allowance so
+// they never crowd out the real attachments.
+const MAX_SYNCED_INLINE_IMAGES = 10;
 const MAX_SYNCED_ATTACHMENT_BYTES = 10 * 1024 * 1024;
 
 /** Refreshes the stored access token if it's expired or about to be. */
@@ -391,7 +399,10 @@ async function syncOneMailbox(
 // has covered everything, then records the version it completed and stops.
 // Bump BACKFILL_VERSION to make every mailbox and email be re-examined once
 // (e.g. after fixing a bug in this logic) — older runs don't count.
-const BACKFILL_VERSION = 3; // 3: re-run after S3-credential failures marked emails as given-up
+// 3: re-run after S3-credential failures marked emails as given-up
+// 4: re-run so emails whose inline images (signatures, pasted pictures) were
+//    never fetched get them — earlier versions never asked Zoho for inline files
+const BACKFILL_VERSION = 4;
 const BACKFILL_WINDOW_MS = 90 * 24 * 60 * 60 * 1000;
 const BACKFILL_MAX_FILLED_PER_RUN = 25;
 const BACKFILL_TIME_BUDGET_MS = 25_000; // leave headroom under the serverless limit
@@ -441,7 +452,6 @@ async function backfillInternalAttachments(
 
       for (const msg of messages) {
         stats.scanned++;
-        if (!msg.hasAttachment) continue;
         stats.withFiles++;
         const counterpart = extractCounterpartEmail(
           target.direction === "inbound" ? msg.fromAddress : msg.toAddress,
@@ -456,8 +466,19 @@ async function backfillInternalAttachments(
           ),
           // $ne also matches emails that were never examined at all
           attachmentsBackfillVersion: { $ne: BACKFILL_VERSION },
-        }).select("_id attachments attachmentBackfillAttempts");
-        if (!log || log.attachments?.length) continue;
+        }).select("_id body attachments attachmentBackfillAttempts");
+        if (!log) continue;
+        // Inline images: emails synced before they were fetched have none (or
+        // only their real files) stored, and their body still points at the
+        // original, unreachable image. Zoho reports hasAttachment=false for a
+        // signature-only message, so the body — not that flag — says whether
+        // there is anything to fetch.
+        const needsInline = hasUnresolvedInlineImages(
+          log.body ?? "",
+          (log.attachments ?? []) as any,
+        );
+        if (!msg.hasAttachment && !needsInline) continue;
+        if (log.attachments?.length && !needsInline) continue;
         stats.matched++;
 
         if (
@@ -469,18 +490,25 @@ async function backfillInternalAttachments(
         }
 
         try {
+          // When the email already has its real files stored, fetch only the
+          // inline images and add them — never re-download (and orphan) files.
+          const alreadyHasFiles = !!log.attachments?.length;
           const attachments = await fetchAttachments(
             accessToken,
             accountId,
             target.folderId,
             msg,
+            log.body ?? "",
+            { inlineOnly: alreadyHasFiles },
           );
           // A clean answer — even "no files" — means we're done with this email.
           await EmailLog.updateOne(
             { _id: log._id },
             {
-              ...(attachments.length ? { attachments } : {}),
-              attachmentsBackfillVersion: BACKFILL_VERSION,
+              $set: { attachmentsBackfillVersion: BACKFILL_VERSION },
+              ...(attachments.length
+                ? { $push: { attachments: { $each: attachments } } }
+                : {}),
             },
           );
           attachments.length ? stats.filled++ : stats.empty++;
@@ -891,34 +919,79 @@ type SyncedAttachment = {
 };
 
 /** Downloads a message's attachments into S3. THROWS on failure so callers can tell "none" from "couldn't fetch". */
-async function fetchAttachments(
+// Exported for unit tests.
+export async function fetchAttachments(
   accessToken: string,
   accountId: string,
   folderId: string,
   msg: ZohoMessageSummary,
   body = "",
+  opts: { inlineOnly?: boolean } = {},
 ): Promise<SyncedAttachment[]> {
   // Zoho often reports hasAttachment=false for messages whose only "attachment"
   // is an inline image (e.g. an email signature), so also look when the HTML
   // body points at inline images.
   if (!msg.hasAttachment && !bodyHasInlineImageRefs(body)) return [];
-  const metas = await listMessageAttachments(
+  const allMetas = await listMessageAttachments(
     accessToken,
     accountId,
     folderId,
     msg.messageId,
   );
+  // Real files and inline images have separate caps; oversized files are
+  // skipped rather than risk the serverless function timing out.
+  const metas = planSyncedAttachments(
+    allMetas,
+    {
+      maxFiles: MAX_SYNCED_ATTACHMENTS,
+      maxInline: MAX_SYNCED_INLINE_IMAGES,
+      maxBytes: MAX_SYNCED_ATTACHMENT_BYTES,
+    },
+    opts,
+  );
   const results: SyncedAttachment[] = [];
-  for (const meta of metas.slice(0, MAX_SYNCED_ATTACHMENTS)) {
-    // Skip oversized files rather than risk the serverless function timing out.
-    if (meta.attachmentSize > MAX_SYNCED_ATTACHMENT_BYTES) continue;
-    const buffer = await downloadAttachment(
-      accessToken,
-      accountId,
-      folderId,
-      msg.messageId,
-      meta.attachmentId,
-    );
+  let inlineFailure: unknown;
+  for (const meta of metas) {
+    let buffer: Buffer;
+    if (meta.inline) {
+      // One broken signature image must not cost the email its real
+      // attachments: skip it, and only report failure if nothing at all
+      // could be stored (so the backfill knows to retry).
+      try {
+        buffer = await downloadInlineImage(
+          accessToken,
+          accountId,
+          folderId,
+          msg.messageId,
+          meta.contentId ?? meta.attachmentId,
+          meta.attachmentName,
+        ).catch(() =>
+          // Fall back to the ordinary attachment endpoint for this id.
+          downloadAttachment(
+            accessToken,
+            accountId,
+            folderId,
+            msg.messageId,
+            meta.attachmentId,
+          ),
+        );
+      } catch (err) {
+        inlineFailure = err;
+        console.error(
+          `Zoho sync: inline image "${meta.attachmentName}" of message ${msg.messageId} could not be downloaded:`,
+          (err as any)?.response?.status ?? (err as any)?.message ?? err,
+        );
+        continue;
+      }
+    } else {
+      buffer = await downloadAttachment(
+        accessToken,
+        accountId,
+        folderId,
+        msg.messageId,
+        meta.attachmentId,
+      );
+    }
     const fileKey = await uploadBufferToS3(
       buffer,
       meta.attachmentName,
@@ -932,6 +1005,7 @@ async function fetchAttachments(
       contentId: meta.contentId,
     });
   }
+  if (inlineFailure && results.length === 0) throw inlineFailure;
   return results;
 }
 

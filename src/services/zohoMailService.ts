@@ -224,7 +224,28 @@ export interface ZohoAttachmentMeta {
   contentType: string;
   /** Content-ID for images embedded in the HTML body (<img src="cid:...">), when Zoho reports one. */
   contentId?: string;
+  /**
+   * True for images embedded in the body (signatures, pasted pictures). Zoho
+   * lists these separately (data.inline) and only when asked, and they are
+   * downloaded from a different endpoint than normal attachments.
+   */
+  inline?: boolean;
 }
+
+/** Maps one entry of Zoho's attachment / inline list to our shape. */
+const toAttachmentMeta = (a: any, inline: boolean): ZohoAttachmentMeta => ({
+  attachmentId: String(a.attachmentId),
+  attachmentName: a.attachmentName || a.fileName || (inline ? "image" : "attachment"),
+  attachmentSize: Number(a.attachmentSize ?? a.size ?? 0),
+  contentType:
+    a.contentType ||
+    a.attachmentContentType ||
+    guessMimeType(a.attachmentName || a.fileName || ""),
+  contentId: (a.cid || a.contentId || a.contentID || a.cId || undefined) as
+    | string
+    | undefined,
+  inline,
+});
 
 export async function listMessageAttachments(
   accessToken: string,
@@ -232,25 +253,27 @@ export async function listMessageAttachments(
   folderId: string,
   messageId: string,
 ): Promise<ZohoAttachmentMeta[]> {
+  // includeInline defaults to FALSE in Zoho's API: without it, images embedded
+  // in the body (email signatures, pasted pictures) are simply not returned,
+  // so they were never stored and showed up as broken images.
   const res = await axios.get(
     `https://${MAIL_API_DOMAIN}/api/accounts/${accountId}/folders/${folderId}/messages/${messageId}/attachmentinfo`,
-    { headers: authHeader(accessToken) },
+    { headers: authHeader(accessToken), params: { includeInline: true } },
   );
-  // Zoho nests the list under data.attachments; accept a bare array too.
+  // Zoho nests the lists under data.attachments / data.inline; accept a bare
+  // array too.
   const raw = res.data?.data;
-  const list: any[] = Array.isArray(raw) ? raw : (raw?.attachments ?? []);
-  return list.map((a) => ({
-    attachmentId: String(a.attachmentId),
-    attachmentName: a.attachmentName || a.fileName || "attachment",
-    attachmentSize: Number(a.attachmentSize ?? a.size ?? 0),
-    contentType:
-      a.contentType ||
-      a.attachmentContentType ||
-      guessMimeType(a.attachmentName || a.fileName || ""),
-    contentId: (a.cid || a.contentId || a.contentID || a.cId || undefined) as
-      | string
-      | undefined,
-  }));
+  const files: any[] = Array.isArray(raw) ? raw : (raw?.attachments ?? []);
+  const inline: any[] = Array.isArray(raw) ? [] : (raw?.inline ?? []);
+
+  const seen = new Set(files.map((a) => String(a.attachmentId)));
+  return [
+    ...files.map((a) => toAttachmentMeta(a, false)),
+    // Never list the same file twice if Zoho repeats it in both lists.
+    ...inline
+      .filter((a) => !seen.has(String(a.attachmentId)))
+      .map((a) => toAttachmentMeta(a, true)),
+  ];
 }
 
 const MIME_BY_EXT: Record<string, string> = {
@@ -283,6 +306,30 @@ export async function downloadAttachment(
   const res = await axios.get(
     `https://${MAIL_API_DOMAIN}/api/accounts/${accountId}/folders/${folderId}/messages/${messageId}/attachments/${attachmentId}`,
     { headers: authHeader(accessToken), responseType: "arraybuffer" },
+  );
+  return Buffer.from(res.data);
+}
+
+/**
+ * Downloads an image embedded in a message body, by its Content-ID
+ * (Zoho: GET …/messages/{id}/inline?contentId=…). Normal attachments use
+ * downloadAttachment instead.
+ */
+export async function downloadInlineImage(
+  accessToken: string,
+  accountId: string,
+  folderId: string,
+  messageId: string,
+  contentId: string,
+  fileName?: string,
+): Promise<Buffer> {
+  const res = await axios.get(
+    `https://${MAIL_API_DOMAIN}/api/accounts/${accountId}/folders/${folderId}/messages/${messageId}/inline`,
+    {
+      headers: authHeader(accessToken),
+      params: { contentId, ...(fileName ? { fileName } : {}) },
+      responseType: "arraybuffer",
+    },
   );
   return Buffer.from(res.data);
 }

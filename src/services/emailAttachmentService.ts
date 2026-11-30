@@ -190,6 +190,41 @@ export function resolveCidImages(
   return out;
 }
 
+/**
+ * True when the body still points at inline images that no stored attachment
+ * covers (a cid: or Zoho image URL that resolveCidImages could not swap for a
+ * real URL) — i.e. the email would show broken images. Used by the backfill to
+ * find emails that were synced before inline images were being fetched.
+ */
+export const hasUnresolvedInlineImages = (
+  body = "",
+  attachments: IEmailAttachment[] = [],
+): boolean => bodyHasInlineImageRefs(resolveCidImages(body, attachments));
+
+interface PlannableMeta {
+  attachmentSize: number;
+  inline?: boolean;
+}
+
+/**
+ * Picks which of a message's files to download. Real attachments and inline
+ * images get SEPARATE caps so a signature image can't push a real attachment
+ * out of the limit (or the other way round), and oversized files are skipped
+ * rather than risk the serverless function timing out.
+ */
+export function planSyncedAttachments<T extends PlannableMeta>(
+  metas: T[],
+  limits: { maxFiles: number; maxInline: number; maxBytes: number },
+  opts: { inlineOnly?: boolean } = {},
+): T[] {
+  const ok = (m: T) => m.attachmentSize <= limits.maxBytes;
+  const files = opts.inlineOnly
+    ? []
+    : metas.filter((m) => !m.inline && ok(m)).slice(0, limits.maxFiles);
+  const inline = metas.filter((m) => m.inline && ok(m)).slice(0, limits.maxInline);
+  return [...files, ...inline];
+}
+
 // ═════════════════════════════════════════════════════════════════
 // DIRECT-TO-S3 UPLOADS
 // The browser uploads straight to S3 with a presigned POST, then sends the
