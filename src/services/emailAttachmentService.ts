@@ -162,15 +162,24 @@ export function resolveCidImages(
 
   // 1) cid:xyz  — the id may contain spaces (e.g. "Signature Nixon.png"), so try
   //    everything up to the closing quote first, then just the first word.
+  const lookup = (k: string) => (k ? (byCid.get(k) ?? byName.get(k)) : undefined);
+  // Outlook-style ids look like "image001.png@01DC5A3B.9F2E1A40"; Zoho lists
+  // such an image by its plain file name, so also try the part before the "@".
+  const beforeAt = (k: string) => k.split("@")[0];
+
   let out = body.replace(/cid:([^"'>)]+)/gi, (match, raw: string) => {
     const full = norm(raw);
-    const firstWord = norm(raw.split(/\s+/)[0] ?? "");
-    const hit =
-      byCid.get(full) ?? byName.get(full) ?? byCid.get(firstWord) ?? byName.get(firstWord);
-    if (!hit) return match;
-    // If we matched only the first word, keep whatever followed it intact.
-    const consumed = byCid.has(full) || byName.has(full) ? "" : raw.slice(raw.split(/\s+/)[0].length);
-    return hit + consumed;
+    const firstToken = raw.split(/\s+/)[0] ?? "";
+    const firstWord = norm(firstToken);
+
+    // The whole value is the id (it may contain spaces, e.g. "Signature Nixon.png").
+    const whole = lookup(full) ?? (beforeAt(full) !== full ? lookup(beforeAt(full)) : undefined);
+    if (whole) return whole;
+
+    // Otherwise only the first word is the id; keep whatever followed it intact.
+    const first =
+      lookup(firstWord) ?? (beforeAt(firstWord) !== firstWord ? lookup(beforeAt(firstWord)) : undefined);
+    return first ? first + raw.slice(firstToken.length) : match;
   });
 
   // 2) Zoho-hosted inline image URLs — match by cid= or by the file name (f= / fileName=).

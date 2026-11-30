@@ -402,7 +402,10 @@ async function syncOneMailbox(
 // 3: re-run after S3-credential failures marked emails as given-up
 // 4: re-run so emails whose inline images (signatures, pasted pictures) were
 //    never fetched get them — earlier versions never asked Zoho for inline files
-const BACKFILL_VERSION = 4;
+// 5: re-run — the lookup only matched the old pair-based dedupe key, so emails
+//    stored under the message-level key were skipped even though the mailbox
+//    was marked complete
+const BACKFILL_VERSION = 5;
 const BACKFILL_WINDOW_MS = 90 * 24 * 60 * 60 * 1000;
 const BACKFILL_MAX_FILLED_PER_RUN = 25;
 const BACKFILL_TIME_BUDGET_MS = 25_000; // leave headroom under the serverless limit
@@ -459,11 +462,20 @@ async function backfillInternalAttachments(
         if (!staffByEmail.has(counterpart)) continue; // client mail is handled elsewhere
 
         const log = await EmailLog.findOne({
-          dedupeKey: computeInternalDedupeKey(
-            [integration.emailAddress, counterpart],
-            msg.subject,
-            Number(msg.receivedTime),
-          ),
+          // Emails are stored under the message-level key; only older rows
+          // still carry the pair-based one. Looking up just the pair key meant
+          // every newer email was skipped here — never repaired, yet the
+          // mailbox was still marked "complete".
+          dedupeKey: {
+            $in: [
+              computeMessageDedupeKey(msg),
+              computeInternalDedupeKey(
+                [integration.emailAddress, counterpart],
+                msg.subject,
+                Number(msg.receivedTime),
+              ),
+            ],
+          },
           // $ne also matches emails that were never examined at all
           attachmentsBackfillVersion: { $ne: BACKFILL_VERSION },
         }).select("_id body attachments attachmentBackfillAttempts");

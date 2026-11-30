@@ -137,3 +137,31 @@ describe("hasUnresolvedInlineImages", () => {
     expect(hasUnresolvedInlineImages("", [])).toBe(false);
   });
 });
+
+describe("resolveCidImages matching", () => {
+  const png = (filename: string, contentId?: string) =>
+    ({ fileKey: `${filename}.key`, filename, contentId, mimeType: "image/png", size: 1 }) as any;
+
+  it("matches by Content-ID", () => {
+    const out = resolveCidImages('<img src="cid:abc123">', [png("a.png", "abc123")]);
+    expect(out).toContain("/api/files/a.png.key");
+    expect(out).not.toContain("cid:");
+  });
+
+  it("matches an id that contains spaces by file name", () => {
+    const out = resolveCidImages('<img src="cid:Signature Nixon.png" alt="x">', [png("Signature Nixon.png", "0.1__inline")]);
+    expect(out).toContain("/api/files/Signature%20Nixon.png.key");
+    expect(out).not.toContain("cid:");
+  });
+
+  it("matches Outlook-style ids (name@hash) to the plain file name Zoho reports", () => {
+    const out = resolveCidImages('<img src="cid:image001.png@01DC5A3B.9F2E1A40">', [png("image001.png", "0.288.9__inline__img__src")]);
+    expect(out).toContain("/api/files/image001.png.key");
+    expect(out).not.toContain("cid:");
+  });
+
+  it("leaves an id nothing matches untouched", () => {
+    const body = '<img src="cid:unknown@x">';
+    expect(resolveCidImages(body, [png("other.png", "other")])).toBe(body);
+  });
+});
