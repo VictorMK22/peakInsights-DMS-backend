@@ -21,6 +21,7 @@ import { EmailIntegrationModel } from "../models/EmailIntegration";
 import { getAccountantSupervisorIds } from "../utils/accountantSupervisors";
 import mongoose, { PipelineStage } from "mongoose";
 import { logClientActivity } from "../utils/clientAudit";
+import { loadMailAttachments } from "../services/emailAttachmentService";
 import { clientLabel } from "../utils/clientLabel";
 import {
   allClientAddresses,
@@ -2310,6 +2311,104 @@ export const sendClientEmail = async (req: AuthRequest, res: Response) => {
   } catch (err) {
     res.status(500).json({ success: false });
     return;
+  }
+};
+
+// POST /clients/:id/emails/:emailId/resend — re-attempt delivery of an
+// outbound email whose SMTP send failed. Re-uses the stored record (same
+// subject, body, recipients, Cc and S3 attachments) instead of creating a
+// duplicate, and flips it to "sent" only once the mail server accepts it.
+export const resendClientEmail = async (req: AuthRequest, res: Response) => {
+  try {
+    const ok = await canAccess(req.params.id, req.user!.userId, req.user!.role);
+    if (!ok)
+      return res.status(403).json({ success: false, message: "Access denied" });
+
+    const record = await ClientEmailModel.findOne({
+      _id: req.params.emailId,
+      clientId: req.params.id,
+    });
+    if (!record)
+      return res.status(404).json({ success: false, message: "Email not found" });
+
+    // Same rule as delete: the author or the CEO. Stops anyone who can merely
+    // see the client from re-firing a colleague's email.
+    const isAuthor = record.authorId.toString() === req.user!.userId;
+    if (!isAuthor && !isCEO(req))
+      return res.status(403).json({
+        success: false,
+        message: "You can only resend your own emails",
+      });
+
+    if (
+      record.direction !== "outbound" ||
+      record.source !== "system" ||
+      record.status !== "failed"
+    )
+      return res.status(409).json({
+        success: false,
+        message: "Only a failed outbound email can be resent",
+      });
+
+    const toLine = (record.toEmail ?? "").trim();
+    if (!toLine)
+      return res
+        .status(400)
+        .json({ success: false, message: "This email has no recipient on record" });
+
+    const sender = await User.findById(record.authorId).select("name email");
+    const client = await ClientModel.findById(req.params.id).select("name");
+
+    let failureReason: string | null = null;
+    try {
+      await sendDirectUserEmail({
+        toEmail: toLine,
+        ccEmails: record.cc?.length ? record.cc.map((c) => c.email) : undefined,
+        subject: record.subject,
+        body: record.body,
+        fromName: sender?.name ?? "Account Manager",
+        fromEmail: sender?.email,
+        attachments: await loadMailAttachments(record.attachments as any),
+      });
+    } catch (mailErr: any) {
+      console.error("Client email resend failed:", mailErr);
+      failureReason = mailErr?.message || "Unknown email error";
+    }
+
+    if (!failureReason) {
+      record.status = "sent";
+      record.sentAt = new Date();
+      await record.save();
+    }
+
+    await logClientActivity(req, {
+      clientId: req.params.id,
+      clientName: client?.name,
+      category: "email",
+      action: failureReason ? "email_failed" : "email_resent",
+      summary: `${failureReason ? "Failed to resend" : "Resent"} email "${record.subject}" to ${toLine}`,
+      details: { subject: record.subject, to: toLine.split(",").map((e) => e.trim()) },
+    });
+
+    const populated = await record.populate(
+      "authorId",
+      "name role email profilePicture",
+    );
+    const emailObj = populated.toObject();
+    return res.status(failureReason ? 502 : 200).json({
+      success: !failureReason,
+      message: failureReason
+        ? `Resend failed: ${failureReason}`
+        : "Email resent successfully",
+      data: {
+        email: {
+          ...emailObj,
+          attachments: withSignedAttachmentUrls(emailObj.attachments),
+        },
+      },
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: "Failed to resend email" });
   }
 };
 

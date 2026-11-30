@@ -19,6 +19,7 @@ import {
   updateClientStage,
   getClientEmails,
   sendClientEmail,
+  resendClientEmail,
   syncClientEmails,
   deleteClientEmail,
   updateClientEmailAddresses,
@@ -130,6 +131,7 @@ router.patch("/:id/stage", updateClientStage);
 router.get("/:id/emails", getClientEmails);
 router.post("/:id/emails/sync", syncClientEmails);
 router.post("/:id/emails/send", uploadToLocal.any(), sendClientEmail);
+router.post("/:id/emails/:emailId/resend", resendClientEmail);
 router.delete("/:id/emails/:emailId", deleteClientEmail);
 
 // WhatsApp channel (real WhatsApp Business Cloud API — see
