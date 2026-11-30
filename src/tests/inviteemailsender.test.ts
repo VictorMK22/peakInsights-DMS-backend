@@ -84,3 +84,33 @@ describe("account invite sender", () => {
     expect(canSendAs(undefined)).toBe(false);
   });
 });
+
+describe("meeting invite sender", () => {
+  const base = {
+    toEmail: "peakinsights@peak-insights.com",
+    toName: "everyone",
+    meetingId: "m1",
+    title: "All hands",
+    organizerName: "Jane Doe",
+    organizerEmail: "jane@peak-insights.com",
+    startTime: new Date("2026-11-30T14:53:00Z"),
+    endTime: new Date("2026-11-30T15:53:00Z"),
+  };
+
+  it("shows the organizer in From, sets Reply-To and lists them in the body", async () => {
+    const { sendMeetingInviteEmail } = load();
+    await sendMeetingInviteEmail(base);
+    expect(sent[0].from).toBe('"Jane Doe via PeakInsights Hub" <peakinsights@peak-insights.com>');
+    expect(sent[0].replyTo).toBe("jane@peak-insights.com");
+    expect(sent[0].html).toContain("Organizer:");
+    expect(sent[0].html).toContain("mailto:jane@peak-insights.com");
+  });
+
+  it("uses the configured logo URL", async () => {
+    process.env.EMAIL_LOGO_URL = "https://cdn.example.com/logo.png";
+    const { sendMeetingInviteEmail } = load();
+    await sendMeetingInviteEmail(base);
+    delete process.env.EMAIL_LOGO_URL;
+    expect(sent[0].html).toContain('src="https://cdn.example.com/logo.png"');
+  });
+});

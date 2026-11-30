@@ -150,7 +150,17 @@ function buildFrom(senderName?: string, fromAddress?: string): string {
 // ─── Helpers ──────────────────────────────────────────────────────
 const APP_URL = process.env.FRONTEND_URL ?? "http://localhost:5173";
 // Served from the frontend's /public folder (public/peakinsights-logo.png).
-const LOGO_URL = `${APP_URL.replace(/\/+$/, "")}/peakinsights-logo.png`;
+// Set EMAIL_LOGO_URL to an absolute public https URL to host the logo
+// somewhere else (e.g. if FRONTEND_URL is not publicly reachable). Mail
+// clients load this from the recipient's side, so localhost never works.
+const LOGO_URL =
+  process.env.EMAIL_LOGO_URL?.trim() ||
+  `${APP_URL.replace(/\/+$/, "")}/peakinsights-logo.png`;
+if (/localhost|127\.0\.0\.1/.test(LOGO_URL)) {
+  console.warn(
+    `⚠️  Email logo URL is ${LOGO_URL} — recipients can't load it. Set FRONTEND_URL (or EMAIL_LOGO_URL) to the public site URL.`,
+  );
+}
 
 /** "a@x.com, b@y.com" -> ["a@x.com", "b@y.com"]; a single address stays a string. */
 function splitRecipients(to: string): string | string[] {
@@ -740,6 +750,8 @@ interface MeetingEmailData {
   meetingId: string;
   title: string;
   organizerName: string;
+  /** Organizer's address: becomes Reply-To and is shown in the email body. */
+  organizerEmail?: string;
   startTime: Date;
   endTime: Date;
   location?: string;
@@ -764,6 +776,25 @@ const formatMeetingWindow = (start: Date, end: Date) =>
   formatEatWindow(start, end);
 
 /**
+ * Shows the organizer as the sender: "Jane Doe via PeakInsights Hub" in the
+ * From header (address stays the verified shared one) and Reply-To set to
+ * the organizer's own address, so replies go to them.
+ */
+const meetingSender = (data: MeetingEmailData, replyToOverride?: string) => ({
+  replyTo: replyToOverride || data.organizerEmail?.trim() || undefined,
+  opts: { fromName: data.organizerName } as { fromName: string },
+});
+
+/** "Organizer: Jane Doe (jane@…)" row for the email body (input already escaped). */
+const organizerRow = (d: MeetingEmailData) =>
+  info(
+    "Organizer",
+    d.organizerEmail
+      ? `${d.organizerName} (<a href="mailto:${d.organizerEmail}">${d.organizerEmail}</a>)`
+      : d.organizerName,
+  );
+
+/**
  * Meeting emails drop names, titles and locations straight into HTML. Those
  * are staff-typed for ordinary meetings, but a booking-link meeting carries
  * text typed into a PUBLIC form (the client's name becomes part of the
@@ -781,6 +812,7 @@ const escMeeting = <T extends MeetingEmailData & { reason?: string }>(
     toName: esc(data.toName),
     title: esc(data.title),
     organizerName: esc(data.organizerName),
+    organizerEmail: data.organizerEmail ? esc(data.organizerEmail) : undefined,
     location: data.location ? esc(data.location) : data.location,
     meetingLink:
       data.meetingLink && /^https?:\/\//i.test(data.meetingLink)
@@ -831,6 +863,7 @@ export async function sendMeetingInviteEmail(
       ${h1("Meeting Invitation")}
       ${p("Hi " + d.toName + ", " + d.organizerName + " has invited you to a meeting.")}
       ${info("Title", d.title)}
+      ${organizerRow(d)}
       ${info("When", formatMeetingWindow(data.startTime, data.endTime) + (data.isRecurring ? " (recurring)" : ""))}
       ${d.location ? info("Location", d.location) : ""}
       ${d.meetingLink ? info("Meeting link", `<a href="${d.meetingLink}">${d.meetingLink}</a>`) : ""}
@@ -848,7 +881,10 @@ export async function sendMeetingInviteEmail(
       }
     `,
     ),
-    fromEmail,
+    meetingSender(data, fromEmail).replyTo,
+    undefined,
+    undefined,
+    meetingSender(data).opts,
   );
 }
 
@@ -867,6 +903,7 @@ export async function sendMeetingUpdatedEmail(
       ${h1("Meeting Updated")}
       ${p("Hi " + d.toName + ", " + d.organizerName + " updated the meeting details.")}
       ${info("Title", d.title)}
+      ${organizerRow(d)}
       ${info("New time", formatMeetingWindow(data.startTime, data.endTime))}
       ${d.location ? info("Location", d.location) : ""}
       ${d.meetingLink ? info("Meeting link", `<a href="${d.meetingLink}">${d.meetingLink}</a>`) : ""}
@@ -882,7 +919,10 @@ export async function sendMeetingUpdatedEmail(
       }
     `,
     ),
-    fromEmail,
+    meetingSender(data, fromEmail).replyTo,
+    undefined,
+    undefined,
+    meetingSender(data).opts,
   );
 }
 
@@ -901,6 +941,7 @@ export async function sendMeetingPostponedEmail(
       ${h1("Meeting Postponed")}
       ${p("Hi " + d.toName + ", " + d.organizerName + " postponed this meeting.")}
       ${info("Title", d.title)}
+      ${organizerRow(d)}
       ${info("Was scheduled for", formatMeetingWindow(data.startTime, data.endTime))}
       ${
         data.postponedTo
@@ -918,7 +959,10 @@ export async function sendMeetingPostponedEmail(
       }
     `,
     ),
-    fromEmail,
+    meetingSender(data, fromEmail).replyTo,
+    undefined,
+    undefined,
+    meetingSender(data).opts,
   );
 }
 
@@ -937,11 +981,15 @@ export async function sendMeetingCancelledEmail(
       ${h1("Meeting Cancelled")}
       ${p("Hi " + d.toName + ", " + d.organizerName + " cancelled this meeting.")}
       ${info("Title", d.title)}
+      ${organizerRow(d)}
       ${info("Was scheduled for", formatMeetingWindow(data.startTime, data.endTime))}
       ${d.reason ? info("Reason", d.reason) : ""}
     `,
     ),
-    fromEmail,
+    meetingSender(data, fromEmail).replyTo,
+    undefined,
+    undefined,
+    meetingSender(data).opts,
   );
 }
 
