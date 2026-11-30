@@ -24,6 +24,7 @@ import {
   recordReadProgress,
   getDocumentReaders,
   previewDocument,
+  getDocumentContent,
   downloadDocument,
   getDownloadStatus,
   moveDocument,
@@ -52,6 +53,7 @@ router.post("/bulk-delete", bulkDeleteDocuments);
 
 router.get("/:id", getDocument);
 router.put("/:id", updateDocument);
+router.get("/:id/content", getDocumentContent);
 router.patch("/:id/content", patchDocumentContent);
 // Delete = move to Trash. Restore/permanent-delete are the other two
 // legs of the same Drive-style lifecycle.

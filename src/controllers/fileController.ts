@@ -167,3 +167,66 @@ export const serveSheetPreview = async (
     res.status(500).json({ success: false, message: "Could not preview file" });
   }
 };
+
+/**
+ * GET /api/files/:fileKey/html?token=...&exp=...
+ *
+ * Word (.docx) preview for attachments that only have a signed file URL
+ * (email / task / helpdesk attachments). Converts with mammoth, exactly like
+ * /documents/:id/preview does. Same credential as serveFile: the signed,
+ * expiring token, verified before storage is touched. The frontend
+ * sanitises the HTML before rendering it.
+ */
+export const serveDocxPreview = async (
+  req: Request,
+  res: Response,
+): Promise<void> => {
+  try {
+    const { fileKey } = req.params;
+    const { token, exp } = req.query as { token?: string; exp?: string };
+
+    if (
+      !fileKey ||
+      fileKey.includes("/") ||
+      fileKey.includes("\\") ||
+      fileKey.includes("..")
+    ) {
+      res
+        .status(400)
+        .json({ success: false, message: "Invalid file reference" });
+      return;
+    }
+
+    if (!verifyFileToken(fileKey, token ?? "", Number(exp))) {
+      res
+        .status(403)
+        .json({ success: false, message: "Invalid or expired file link" });
+      return;
+    }
+
+    if (!/\.docx$/i.test(fileKey)) {
+      res.status(415).json({ success: false, message: "Not a .docx file" });
+      return;
+    }
+
+    if (!(await ensureStoredFile(req, res, fileKey))) return;
+
+    const head = await headObject(fileKey);
+    if (head && head.size > 25 * 1024 * 1024) {
+      res.status(413).json({
+        success: false,
+        message: "This document is too large to preview — download it instead.",
+      });
+      return;
+    }
+
+    const buffer = await downloadFromS3(fileKey);
+    const mammoth = await import("mammoth");
+    const result = await mammoth.convertToHtml({ buffer });
+    res.setHeader("Cache-Control", "private, no-store");
+    res.json({ success: true, type: "html", html: result.value });
+  } catch (err) {
+    console.error("serveDocxPreview error:", err);
+    res.status(500).json({ success: false, message: "Could not preview file" });
+  }
+};

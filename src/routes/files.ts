@@ -1,5 +1,9 @@
 import { Router } from "express";
-import { serveFile } from "../controllers/fileController";
+import {
+  serveFile,
+  serveSheetPreview,
+  serveDocxPreview,
+} from "../controllers/fileController";
 
 const router = Router();
 
@@ -7,6 +11,9 @@ const router = Router();
 // query string is the actual credential. See fileController for
 // validation and serveFile's doc comment for why this replaced the
 // old unauthenticated express.static mount.
+// More specific routes first. Both are authorised by the same signed token.
+router.get("/:fileKey/sheet", serveSheetPreview);
+router.get("/:fileKey/html", serveDocxPreview);
 router.get("/:fileKey", serveFile);
 
 export default router;

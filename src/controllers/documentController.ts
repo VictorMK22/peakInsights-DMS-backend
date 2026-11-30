@@ -1472,6 +1472,61 @@ export const updateDocument = async (
 };
 
 // ─────────────────────────────────────────────────────────────────
+// GET INLINE TEXT CONTENT — what the "Edit Content" editor opens with.
+// Uses the stored contentText; when that is empty (upload-time extraction
+// skipped/failed, or the file arrived via direct-to-storage upload) it is
+// extracted from the stored file on demand and saved, so the editor never
+// opens blank for a document that plainly has content.
+// ─────────────────────────────────────────────────────────────────
+export const getDocumentContent = async (
+  req: AuthRequest,
+  res: Response,
+  next: NextFunction,
+): Promise<void> => {
+  try {
+    const doc = await DocumentModel.findById(req.params.id);
+    if (!doc) {
+      res.status(404).json({ success: false, message: "Document not found" });
+      return;
+    }
+    if (!canModify(doc, req.user!.userId, req.user!.role)) {
+      res.status(403).json({
+        success: false,
+        message: "Only the owner or CEO can edit content",
+      });
+      return;
+    }
+
+    let content = doc.contentText ?? "";
+    let extracted = false;
+    if (!content.trim() && doc.fileKey) {
+      try {
+        const buffer = await downloadFromS3(doc.fileKey);
+        const text = await extractTextContent(
+          buffer,
+          doc.fileType,
+          doc.fileName ?? doc.fileKey,
+        );
+        if (text && text.trim()) {
+          content = text;
+          extracted = true;
+          await DocumentModel.updateOne(
+            { _id: doc._id },
+            { $set: { contentText: text } },
+          );
+        }
+      } catch (e) {
+        console.error("getDocumentContent extraction failed:", e);
+      }
+    }
+
+    res.json({ success: true, data: { content, extracted } });
+  } catch (err) {
+    next(err);
+  }
+};
+
+// ─────────────────────────────────────────────────────────────────
 // PATCH INLINE TEXT CONTENT  (Yjs / rich-text editor persistence)
 // Owner or CEO only — saves the editor's text back to contentText.
 // ─────────────────────────────────────────────────────────────────
