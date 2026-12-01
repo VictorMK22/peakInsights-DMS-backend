@@ -424,40 +424,182 @@ export async function removeSupportingFile(
 }
 
 /**
- * Deletes a report that was started but never submitted. Once a report has
- * been submitted its history must stay, so only a never-submitted draft can
- * go. For Management Accounts the month stays tracked: the client still owes
- * it, so the deadline and any overdue alert are unaffected.
+ * Statuses in which a report may still be deleted, by who is deleting it.
+ *
+ *  • The client's own accountants (Primary / Secondary) can delete a report at
+ *    any stage up to and including "with the supervisor" or "returned" — e.g.
+ *    it was submitted without its document, or for the wrong client.
+ *  • The reviewing Accountant Supervisor can delete a submitted report that is
+ *    waiting for review or was returned, so it can be prepared again properly.
+ *
+ * Nobody can delete a report once it is approved or has been (or started to be)
+ * delivered: that record is what the client was sent. A supervisor who needs to
+ * change an approved report re-opens it (→ "returned"), after which it can be
+ * deleted like any other.
  */
-export async function deleteDraftReport(actor: Actor, id: string): Promise<void> {
+const PREPARER_DELETABLE: string[] = ["draft", "pending_review", "returned"];
+const REVIEWER_DELETABLE: string[] = ["pending_review", "returned"];
+const MIN_DELETE_REASON = 3;
+
+/** True once any delivery to the client was attempted — such a report is a permanent record. */
+const wasEverDelivered = (s: IReportSubmission) =>
+  !!s.sentAt || !!s.delivery?.sentAt || (s.delivery?.attempts?.length ?? 0) > 0;
+
+/** Whether this report was ever submitted for review (so deleting it erases real history). */
+const wasEverSubmitted = (s: IReportSubmission) => s.versions.length > 0;
+
+/**
+ * Deletes a report.
+ *
+ *  - A never-submitted draft goes quietly (as before).
+ *  - A SUBMITTED report (pending review / returned) can be deleted by the
+ *    client's own accountants or by the reviewing supervisor, but only with a
+ *    reason. The row, its uploaded files and its review history are removed, so
+ *    the month can be started afresh; the audit trail keeps who deleted it, why,
+ *    and what was in it. The other side is notified.
+ *  - For Management Accounts the month stays owed: the period goes back to
+ *    "not started", so the deadline and any overdue alert are unaffected —
+ *    deleting a wrong submission can never be used to look "on time".
+ */
+export async function deleteReport(
+  actor: Actor,
+  id: string,
+  input: { reason?: string } = {},
+): Promise<void> {
   const s = await loadSubmission(id);
-  await assertPreparer(actor, s);
-  // Atomic: only a draft with no submission history can be removed.
+
+  // Who is acting: one of the client's accountants, or the reviewing supervisor.
+  const asPreparer = isAssignedAccountant(s, actor.userId);
+  if (!asPreparer) {
+    await assertReviewer(actor, s);
+    // A draft is the accountants' private workspace — the supervisor has not
+    // been handed it yet, so he has no say over it.
+    if (s.status === "draft")
+      throw new WorkflowError(
+        403,
+        "Only the client's own accountants can delete a report that has not been submitted",
+      );
+  }
+  const allowed = asPreparer ? PREPARER_DELETABLE : REVIEWER_DELETABLE;
+
+  if (wasEverDelivered(s) || !allowed.includes(s.status))
+    throw new WorkflowError(
+      409,
+      ["approved", "delivery_failed", "sending", "sent"].includes(s.status)
+        ? "An approved or sent report can't be deleted. A supervisor can re-open an approved report for corrections first."
+        : "This report can no longer be deleted",
+      "NOT_DELETABLE",
+    );
+
+  const submitted = wasEverSubmitted(s);
+  const reason = (input.reason ?? "").trim().slice(0, 500);
+  if (submitted && reason.length < MIN_DELETE_REASON)
+    throw new WorkflowError(
+      400,
+      "Please say why this submission is being deleted (it is kept in the audit trail)",
+      "REASON_REQUIRED",
+    );
+
+  // Atomic and state-checked: if the supervisor approves, or the accountant
+  // edits/resubmits, between our read and this write, nothing is deleted.
   const removed = await ReportSubmission.findOneAndDelete({
     _id: s._id,
-    status: "draft",
-    revision: 0,
-    "versions.0": { $exists: false },
+    status: { $in: allowed },
+    revision: s.revision,
+    sentAt: { $exists: false },
+    "delivery.sentAt": { $exists: false },
+    "delivery.attempts.0": { $exists: false },
   });
   if (!removed)
     throw new WorkflowError(
       409,
-      "Only a report that has not been submitted for review can be deleted",
+      "This report changed while you were deleting it — reload and check its status",
       "NOT_DELETABLE",
     );
-  await Promise.all(removed.supportingFiles.map((f) => deleteFromS3(f.fileKey)));
+
+  // Everything this report uploaded (current files, files frozen into each
+  // submitted version, and any final PDFs) — de-duplicated, since a resubmission
+  // copies earlier file references. Nothing was ever sent, so none is needed.
+  const files = new Map<string, string>();
+  const collect = (list: IStoredFile[] = []) =>
+    list.forEach((f) => {
+      if (!f.removedAt) files.set(f.fileKey, f.filename);
+    });
+  collect(removed.supportingFiles);
+  removed.versions.forEach((v) => collect(v.supportingFiles));
+  collect(removed.finalAttachments);
+  await Promise.allSettled([...files.keys()].map((k) => deleteFromS3(k)));
+
   if (removed.maPeriodId) {
     await MaPeriod.updateOne({ _id: removed.maPeriodId }, { $unset: { submissionId: "" } });
     await syncMaPeriod(removed.maPeriodId, new Date(), actor.userId);
   }
+
   await logReportEvent({
     submissionId: removed._id,
     clientId: removed.clientId,
     periodKey: removed.periodKey,
     action: "report_deleted",
     actorId: actor.userId,
-    details: { reportType: removed.reportType, label: reportLabel(removed) },
+    details: {
+      reportType: removed.reportType,
+      label: reportLabel(removed),
+      statusWhenDeleted: removed.status,
+      revision: removed.revision,
+      deletedBy: asPreparer ? "accountant" : "supervisor",
+      ...(submitted
+        ? {
+            reason,
+            submittedBy: submittersOf(removed),
+            hadSupportingFiles: removed.supportingFiles.length > 0,
+            fileNames: [...files.values()],
+          }
+        : {}),
+    },
   });
+
+  // A never-submitted draft was only ever the accountant's own workspace.
+  if (!submitted) return;
+  const [client, who] = await Promise.all([
+    loadClient(removed.clientId),
+    User.findById(actor.userId).select("name").lean(),
+  ]);
+  const label = `${reportLabel(removed)} – ${clientLabel(client)} – ${removed.periodLabel}`;
+  const meta = {
+    // No submissionId: the report no longer exists, so a notification link
+    // must land on the client/period instead of a missing report.
+    clientId: String(removed.clientId),
+    periodKey: removed.periodKey,
+  };
+  const name = who?.name ?? "A colleague";
+  if (asPreparer) {
+    // Supervisors: the submission has left their queue. Colleagues on the
+    // client's team: their shared report is gone.
+    await Promise.all([
+      notifyUsers(
+        removed.supervisorIds,
+        `${name} deleted the submitted report ${label}: ${reason.slice(0, 160)}. It will be submitted again.`,
+        "report_deleted",
+        { ...meta, audience: "supervisor" },
+        actor.userId,
+      ),
+      notifyUsers(
+        accountantIds(removed),
+        `${name} deleted the submitted report ${label}: ${reason.slice(0, 160)}`,
+        "report_deleted",
+        { ...meta, audience: "accountant" },
+        actor.userId,
+      ),
+    ]);
+  } else {
+    await notifyUsers(
+      accountantIds(removed),
+      `${name} deleted the submitted report ${label}: ${reason.slice(0, 160)}. Please prepare it again, attach the supporting document and resubmit.`,
+      "report_deleted",
+      { ...meta, audience: "accountant" },
+      actor.userId,
+    );
+  }
 }
 
 // ─── Taking a month off the books ("not required") ────────────────
@@ -1461,7 +1603,18 @@ export async function getReportDetail(actor: Actor, id: string) {
     })),
     // What the viewer may do right now (the server still re-checks every action).
     can: {
-      delete: isPreparer && s.status === "draft" && s.versions.length === 0,
+      // Accountants: any time before approval. The reviewing supervisor: a
+      // submitted report that is waiting or was returned. Never once delivery
+      // has started (the server re-checks, with the reviewer rules, on delete).
+      delete:
+        !wasEverDelivered(s) &&
+        ((isPreparer && PREPARER_DELETABLE.includes(s.status)) ||
+          (!isPreparer &&
+            isReviewerView &&
+            actor.role === "supervisor" &&
+            REVIEWER_DELETABLE.includes(s.status))),
+      // A submitted report needs a reason; a never-submitted draft doesn't.
+      deleteNeedsReason: wasEverSubmitted(s),
       edit: isPreparer && editable,
       submit: isPreparer && editable && !blockedReason,
       review: isReviewerView && actor.role === "supervisor" && s.status === "pending_review",

@@ -11,7 +11,7 @@ import {
   presignSupporting,
   removeSupportingFile,
   submitForReview,
-  deleteDraftReport,
+  deleteReport,
   exemptMaPeriod,
   reinstateMaPeriod,
   returnForCorrections,
@@ -142,7 +142,9 @@ export const reinstatePeriod = handle(async (req, res) => {
 });
 
 export const remove = handle(async (req, res) => {
-  await deleteDraftReport(actorOf(req), idParam(req));
+  // The reason travels in the body (DELETE bodies are fine on this stack);
+  // it is mandatory for a submitted report and enforced in the service.
+  await deleteReport(actorOf(req), idParam(req), { reason: req.body?.reason });
   ok(res, { deleted: true });
 });
 

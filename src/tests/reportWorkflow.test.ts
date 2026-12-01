@@ -500,12 +500,19 @@ describe("deleting a started-but-not-submitted report", () => {
     expect((await row()).canDelete).toBe(false);
   });
 
-  it("cannot delete once submitted (history must stay) or after a return", async () => {
+  it("cannot delete once approved or sent — that record is what the client got", async () => {
     const s = await submitDraft();
-    await expect(wf.deleteDraftReport(A(prim), String(s._id))).rejects.toMatchObject({ statusCode: 409, code: "NOT_DELETABLE" });
-    await wf.returnForCorrections(A(sup), String(s._id), "Please fix the bank rec.");
-    await expect(wf.deleteDraftReport(A(prim), String(s._id))).rejects.toMatchObject({ statusCode: 409 });
+    await wf.approveReport(A(sup), String(s._id));
+    await expect(wf.deleteReport(A(prim), String(s._id), { reason: "wrong one" })).rejects.toMatchObject({ statusCode: 409, code: "NOT_DELETABLE" });
+    await expect(wf.deleteReport(A(sup), String(s._id), { reason: "wrong one" })).rejects.toMatchObject({ statusCode: 409, code: "NOT_DELETABLE" });
     expect((await wf.getReportDetail(A(prim), String(s._id))).can.delete).toBe(false);
+    expect((await wf.getReportDetail(A(sup), String(s._id))).can.delete).toBe(false);
+
+    const ref = await upload(sup, String(s._id), "Bright Oct.pdf", PDF);
+    const withPdf = await wf.attachFinalPdfs(A(sup), String(s._id), [ref]);
+    await wf.sendReportToClient(A(sup), String(s._id), { confirmedAttachmentIds: [String(withPdf.finalAttachments[0]._id)] });
+    await expect(wf.deleteReport(A(prim), String(s._id), { reason: "too late" })).rejects.toMatchObject({ statusCode: 409 });
+    await expect(wf.deleteReport(A(sup), String(s._id), { reason: "too late" })).rejects.toMatchObject({ statusCode: 409 });
     expect(await ReportSubmission.findById(s._id)).toBeTruthy();
   });
 
@@ -518,6 +525,163 @@ describe("deleting a started-but-not-submitted report", () => {
     expect(await ReportSubmission.findById(r._id)).toBeTruthy();
     // The Secondary on the client can.
     expect((await del2(String(r._id), tok.sec)).status).toBe(200);
+  });
+});
+
+describe("deleting a SUBMITTED report (e.g. sent without its document)", () => {
+  const delR = (id: string, token: string, body: object = {}) =>
+    request(app).delete(`/api/reports/${id}`).set("Authorization", `Bearer ${token}`).send(body);
+
+  async function uploadSupporting(user: any, id: string, filename: string) {
+    const content = Buffer.from("fake spreadsheet " + "z".repeat(60));
+    const [p] = await wf.presignSupporting(A(user), id, [{ filename, mimeType: "application/octet-stream", size: content.length }]);
+    stored.set(p.fileKey, content);
+    return { fileKey: p.fileKey, filename, token: p.token, exp: p.exp };
+  }
+
+  it("the accountant withdraws a wrong submission: it disappears, the month stays owed, and it can be sent again", async () => {
+    fakeNow("2026-11-20T09:00:00"); // after the 15th
+    const r = await wf.openMaReport(A(prim), String(client._id), "2026-10");
+    const up = await uploadSupporting(prim, String(r._id), "workings.xlsx");
+    await wf.saveDraft(A(prim), String(r._id), { summary: "Find attached financial reports for the client.", uploads: [up] });
+    const s = await wf.submitForReview(A(prim), String(r._id));
+    expect(s.status).toBe("pending_review");
+    expect((await wf.getReportDetail(A(prim), String(s._id))).can.delete).toBe(true);
+    del.mockClear();
+
+    const res = await delR(String(s._id), tok.prim, { reason: "Wrong client's report — will resubmit with the right file." });
+    expect(res.status).toBe(200);
+    expect(await ReportSubmission.findById(s._id)).toBeNull();
+    expect(del).toHaveBeenCalledWith(up.fileKey); // its uploaded file is cleaned up, once
+    expect(del.mock.calls.filter((c) => c[0] === up.fileKey)).toHaveLength(1);
+
+    // Honest accounting: back to "not started" and still overdue — never "on time".
+    const period = await MaPeriod.findOne({ clientId: client._id, periodKey: "2026-10" });
+    expect(period!.submissionId).toBeUndefined();
+    expect(period!.firstSubmittedAt).toBeUndefined();
+    const alerts = await tracking.listActiveAlerts({ accountantId: String(prim._id) });
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0].workflowStatus).toBe("not_started");
+
+    // The history survives in the audit trail, with who/why/what.
+    const ev = await ReportAuditEvent.findOne({ action: "report_deleted" });
+    expect(String(ev!.actorId)).toBe(String(prim._id));
+    expect(ev!.details).toMatchObject({ statusWhenDeleted: "pending_review", deletedBy: "accountant", reason: expect.stringContaining("Wrong client"), fileNames: ["workings.xlsx"] });
+
+    // The supervisor's queue entry is gone and he is told why; the team too.
+    expect(await Notification.countDocuments({ userId: sup._id, type: "report_deleted" })).toBe(1);
+    expect(await Notification.countDocuments({ userId: sec._id, type: "report_deleted" })).toBe(1);
+    expect(await Notification.countDocuments({ userId: prim._id, type: "report_deleted" })).toBe(0); // not the actor
+    expect((await wf.listReports(A(sup))).find((x) => x._id === String(s._id))).toBeUndefined();
+
+    // …and the correct one can be started and submitted (the one-per-month slot is free).
+    const again = await wf.openMaReport(A(prim), String(client._id), "2026-10");
+    expect(String(again._id)).not.toBe(String(s._id));
+    await wf.saveDraft(A(prim), String(again._id), { summary: "Correct October MAs, document attached.", uploads: [await uploadSupporting(prim, String(again._id), "right.xlsx")] });
+    expect((await wf.submitForReview(A(prim), String(again._id))).status).toBe("pending_review");
+  });
+
+  it("the supervisor deletes a submission that arrived without its document, and the accountants are told", async () => {
+    const s = await submitDraft(); // submitted with a summary only — no file
+    expect(s.supportingFiles).toHaveLength(0);
+    const d = await wf.getReportDetail(A(sup), String(s._id));
+    expect(d.can.delete).toBe(true);
+    expect(d.can.deleteNeedsReason).toBe(true);
+
+    const res = await delR(String(s._id), tok.sup, { reason: "No attachment came with this submission." });
+    expect(res.status).toBe(200);
+    expect(await ReportSubmission.findById(s._id)).toBeNull();
+    expect((await ReportAuditEvent.findOne({ action: "report_deleted" }))!.details).toMatchObject({ deletedBy: "supervisor", hadSupportingFiles: false });
+    for (const u of [prim, sec]) {
+      const n = await Notification.findOne({ userId: u._id, type: "report_deleted" });
+      expect(n!.message).toContain("No attachment came with this submission");
+      expect((n!.meta as any).audience).toBe("accountant");
+      expect((n!.meta as any).submissionId).toBeUndefined(); // the report is gone — no dead link
+    }
+    expect(await Notification.countDocuments({ userId: sup._id, type: "report_deleted" })).toBe(0);
+    expect((await wf.openMaReport(A(prim), String(client._id), "2026-10")).status).toBe("draft");
+  });
+
+  it("a reason is required for a submitted report — and nothing is touched without one", async () => {
+    const s = await submitDraft();
+    for (const body of [{}, { reason: "" }, { reason: "  ok " }]) {
+      const res = await delR(String(s._id), tok.sup, body);
+      expect(res.status).toBe(400);
+      expect(res.body.code).toBe("REASON_REQUIRED");
+    }
+    expect((await delR(String(s._id), tok.prim)).status).toBe(400);
+    expect(await ReportSubmission.findById(s._id)).toBeTruthy();
+    expect(del).not.toHaveBeenCalled();
+    expect(await ReportAuditEvent.countDocuments({ action: "report_deleted" })).toBe(0);
+  });
+
+  it("a report returned for corrections can also be deleted — by either side — cleaning up every file it ever held", async () => {
+    fakeNow("2026-11-10T09:00:00");
+    const r = await wf.openMaReport(A(prim), String(client._id), "2026-10");
+    const up = await uploadSupporting(prim, String(r._id), "v1.xlsx");
+    await wf.saveDraft(A(prim), String(r._id), { summary: "First version of October MAs.", uploads: [up] });
+    await wf.submitForReview(A(prim), String(r._id));
+    await wf.returnForCorrections(A(sup), String(r._id), "Please fix the bank rec.");
+    await wf.saveDraft(A(prim), String(r._id), { uploads: [await uploadSupporting(prim, String(r._id), "v2.xlsx")] });
+    await wf.submitForReview(A(prim), String(r._id)); // revision 2 re-freezes v1 + v2
+    await wf.returnForCorrections(A(sup), String(r._id), "Still wrong.");
+    del.mockClear();
+
+    expect((await wf.getReportDetail(A(sup), String(r._id))).can.delete).toBe(true);
+    expect((await delR(String(r._id), tok.sup, { reason: "Starting this one over" })).status).toBe(200);
+    const keys = del.mock.calls.map((c) => c[0]);
+    expect(new Set(keys).size).toBe(keys.length); // each object deleted once, despite being frozen into two versions
+    expect(keys).toHaveLength(2);
+
+    const r2 = await wf.openMaReport(A(prim), String(client._id), "2026-10");
+    await wf.saveDraft(A(prim), String(r2._id), { summary: "Fresh start on October." });
+    await wf.submitForReview(A(prim), String(r2._id));
+    await wf.returnForCorrections(A(sup), String(r2._id), "Add the file.");
+    expect((await delR(String(r2._id), tok.prim, { reason: "Withdrawing, redoing" })).status).toBe(200);
+  });
+
+  it("an approved report must be re-opened before it can be deleted", async () => {
+    const s = await submitDraft();
+    await wf.approveReport(A(sup), String(s._id));
+    expect((await delR(String(s._id), tok.sup, { reason: "oops" })).status).toBe(409);
+    await wf.reopenReport(A(sup), String(s._id), "Wrong document approved");
+    expect((await delR(String(s._id), tok.sup, { reason: "Wrong document approved" })).status).toBe(200);
+  });
+
+  it("only people on this report can delete it: not other accountants, the CEO, or a supervisor on a draft", async () => {
+    const s = await submitDraft();
+    expect((await delR(String(s._id), tok.stranger, { reason: "not mine" })).status).toBe(403);
+    expect((await delR(String(s._id), tok.ceo, { reason: "not mine" })).status).toBe(403);
+    expect(await ReportSubmission.findById(s._id)).toBeTruthy();
+    expect((await wf.getReportDetail(A(stranger), String(s._id)).catch(() => null))).toBeNull(); // can't even open it
+
+    // The supervisor cannot reach into someone's unsubmitted draft.
+    const c2 = await ClientModel.create({ name: "Other Co", email: "o@o.co", company: "O", createdBy: ceo._id, assignedTo: [prim._id], allocatedAccountant: prim._id, isSalesLead: false } as any);
+    const draft = await wf.openMaReport(A(prim), String(c2._id), "2026-10");
+    expect((await delR(String(draft._id), tok.sup)).status).toBe(403);
+    expect((await wf.getReportDetail(A(sup), String(draft._id))).can.delete).toBe(false);
+  });
+
+  it("the submitter cannot be the reviewer: a supervisor who submitted a report deletes it as its accountant, not as reviewer", async () => {
+    const own = await ClientModel.create({ name: "Emmanuel Client", email: "c@c.co.ke", company: "E", createdBy: ceo._id, assignedTo: [sup._id, sec._id], allocatedAccountant: sup._id, isSalesLead: false } as any);
+    fakeNow("2026-11-12T09:00:00");
+    const r = await wf.openMaReport(A(sec), String(own._id), "2026-10");
+    await wf.saveDraft(A(sec), String(r._id), { summary: "Secondary prepared October MAs." });
+    await wf.submitForReview(A(sec), String(r._id));
+    // sup is the client's Primary → he is a preparer of this report and may withdraw it too.
+    expect((await wf.getReportDetail(A(sup), String(r._id))).can.delete).toBe(true);
+    expect((await delR(String(r._id), tok.sec, { reason: "Wrong file, redoing" })).status).toBe(200);
+  });
+
+  it("a race with the approval is safe: if it was approved first, nothing is deleted", async () => {
+    const s = await submitDraft();
+    // Simulate the supervisor approving between the delete's read and its write.
+    const orig = ReportSubmission.findOneAndDelete.bind(ReportSubmission);
+    const spy = jest.spyOn(ReportSubmission, "findOneAndDelete").mockImplementationOnce(((...a: any[]) =>
+      wf.approveReport(A(sup), String(s._id)).then(() => (orig as any)(...a))) as any);
+    await expect(wf.deleteReport(A(prim), String(s._id), { reason: "withdraw" })).rejects.toMatchObject({ statusCode: 409 });
+    spy.mockRestore();
+    expect((await ReportSubmission.findById(s._id))!.status).toBe("approved");
   });
 });
 
@@ -614,7 +778,7 @@ describe("marking a month's MAs as not required (e.g. test data)", () => {
     const r = await wf.openMaReport(A(prim), String(client._id), "2026-10");
     const id = await periodId();
     await expect(wf.exemptMaPeriod(A(ceo), id, "Test client")).rejects.toMatchObject({ statusCode: 409, code: "HAS_REPORT" });
-    await wf.deleteDraftReport(A(prim), String(r._id));
+    await wf.deleteReport(A(prim), String(r._id));
     await expect(wf.exemptMaPeriod(A(ceo), id, "Test client")).resolves.toBeUndefined();
     await MaPeriod.updateOne({ _id: id }, { exempt: false, sentAt: new Date() });
     await expect(wf.exemptMaPeriod(A(ceo), id, "Test client")).rejects.toMatchObject({ statusCode: 409 });
