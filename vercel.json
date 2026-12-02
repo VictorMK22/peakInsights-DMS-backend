@@ -16,6 +16,47 @@
       "source": "/api/cron/index-large-documents",
       "destination": "/api/index-large"
     },
-    { "source": "/(.*)", "destination": "/api/index" }
+    {
+      "source": "/(.*)",
+      "destination": "/api/index"
+    }
+  ],
+  "crons": [
+    {
+      "path": "/api/cron/sync-emails",
+      "schedule": "*/5 * * * *"
+    },
+    {
+      "path": "/api/cron/process-documents",
+      "schedule": "*/5 * * * *"
+    },
+    {
+      "path": "/api/cron/index-large-documents",
+      "schedule": "*/10 * * * *"
+    },
+    {
+      "path": "/api/cron/meeting-reminders",
+      "schedule": "*/5 * * * *"
+    },
+    {
+      "path": "/api/cron/booking-requests",
+      "schedule": "*/5 * * * *"
+    },
+    {
+      "path": "/api/cron/task-reminders",
+      "schedule": "*/5 * * * *"
+    },
+    {
+      "path": "/api/cron/sweep-uploads",
+      "schedule": "0 * * * *"
+    },
+    {
+      "path": "/api/cron/sales-weekly-report",
+      "schedule": "59 20 * * 4"
+    },
+    {
+      "path": "/api/cron/ma-deadlines",
+      "schedule": "0 3 * * *"
+    }
   ]
 }

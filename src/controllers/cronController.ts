@@ -24,12 +24,11 @@ import { scheduleErrorReport } from "../services/errorReportService";
 import { runMaDeadlineMonitor } from "../services/maTrackingService";
 
 // ═════════════════════════════════════════════════════════════════
-// These two endpoints replace the BullMQ-queued background jobs used
+// These endpoints replace the BullMQ-queued background jobs used
 // in the traditional (Redis + worker process) deployment. On Vercel,
 // there's no persistent worker to run them continuously — instead,
-// an external free scheduler (cron-job.org / a scheduled GitHub
-// Actions workflow) calls these on an interval. See the deployment
-// guide for exact setup.
+// Vercel Cron calls them on the schedules in vercel.json (GET; POST also
+// works for a manual run). They are protected by CRON_SECRET.
 // ═════════════════════════════════════════════════════════════════
 
 /**
@@ -92,7 +91,10 @@ export const runEmailSync = async (req: Request, res: Response) => {
  * original documents stuck in the first place.
  */
 export const runDocumentRetrySweep = async (_req: Request, res: Response) => {
-  const BATCH_SIZE = 5;
+  // Up to this many per run, and it stops starting new ones once the time
+  // budget is used, so the run always finishes inside the function's limit.
+  const BATCH_SIZE = 15;
+  const deadline = Date.now() + 200_000;
   const twoMinutesAgo = new Date(Date.now() - 2 * 60 * 1000);
 
   try {
@@ -129,7 +131,10 @@ export const runDocumentRetrySweep = async (_req: Request, res: Response) => {
       .lean();
 
     let succeeded = 0;
+    let attempted = 0;
     for (const doc of stuck) {
+      if (Date.now() >= deadline) break; // the rest are picked up next run
+      attempted++;
       const ok = await processDocumentDirectly({
         documentId: String(doc._id),
         fileKey: doc.fileKey!,
@@ -140,7 +145,7 @@ export const runDocumentRetrySweep = async (_req: Request, res: Response) => {
 
     res.json({
       success: true,
-      message: `Retry sweep processed ${stuck.length} document(s), ${succeeded} succeeded`,
+      message: `Retry sweep processed ${attempted} document(s), ${succeeded} succeeded`,
     });
   } catch (err) {
     console.error("Cron document retry sweep failed:", err);
@@ -157,8 +162,8 @@ export const runDocumentRetrySweep = async (_req: Request, res: Response) => {
 export const runLargeDocumentIndex = async (_req: Request, res: Response) => {
   try {
     const summary = await indexPendingLargeDocuments({
-      maxDocs: 5,
-      budgetMs: 200_000,
+      maxDocs: 10,
+      budgetMs: 240_000, // of this function's 300s limit (see vercel.json)
     });
     res.json({ success: true, message: "Large-document indexing run completed", ...summary });
   } catch (err) {

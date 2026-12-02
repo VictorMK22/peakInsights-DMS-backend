@@ -1,4 +1,4 @@
-import { OFFICE_PREVIEW_EXT, officeToHtml } from "../utils/officePreview";
+import { OFFICE_PREVIEW_MAX_BYTES } from "../utils/officePreview";
 import { Request, Response } from "express";
 import { verifyFileToken } from "../utils/fileAccessToken";
 import {
@@ -213,7 +213,7 @@ export const serveOfficePreview = async (
     if (!(await ensureStoredFile(req, res, fileKey))) return;
 
     const head = await headObject(fileKey);
-    if (head && head.size > 25 * 1024 * 1024) {
+    if (head && head.size > OFFICE_PREVIEW_MAX_BYTES) {
       res.status(413).json({
         success: false,
         message: "This document is too large to preview — download it instead.",

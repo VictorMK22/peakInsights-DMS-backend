@@ -35,8 +35,8 @@ export interface LargeIndexSummary {
 }
 
 export async function indexPendingLargeDocuments({
-  maxDocs = 5,
-  budgetMs = 200_000,
+  maxDocs = 10,
+  budgetMs = 240_000,
 }: { maxDocs?: number; budgetMs?: number } = {}): Promise<LargeIndexSummary> {
   const started = Date.now();
   const out: LargeIndexSummary = {

@@ -35,7 +35,11 @@
  * Everything performance/collaboration-related belongs to Tasks.
  */
 
-import { OFFICE_PREVIEW_EXT, officeToHtml } from "../utils/officePreview";
+import {
+  OFFICE_PREVIEW_EXT,
+  OFFICE_PREVIEW_MAX_BYTES,
+  officeToHtml,
+} from "../utils/officePreview";
 import { Response, NextFunction } from "express";
 import { AuthRequest } from "../types/auth";
 import { DocumentModel } from "../models/Document";
@@ -2268,7 +2272,7 @@ export const previewDocument = async (
     const officeName = doc.fileName ?? doc.fileKey;
     if (
       OFFICE_PREVIEW_EXT.test(officeName) &&
-      (doc.fileSize ?? 0) <= 25 * 1024 * 1024
+      (doc.fileSize ?? 0) <= OFFICE_PREVIEW_MAX_BYTES
     ) {
       try {
         const fileBuffer = await downloadFromS3(doc.fileKey);

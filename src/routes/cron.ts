@@ -1,4 +1,4 @@
-import { Router } from "express";
+import { Router, RequestHandler } from "express";
 import { requireCronSecret } from "../middleware/cronAuth";
 import {
   runEmailSync,
@@ -15,18 +15,26 @@ import {
 const router = Router();
 router.use(requireCronSecret);
 
-router.post("/sync-emails", runEmailSync);
-router.post("/process-documents", runDocumentRetrySweep);
+// Vercel Cron calls these with GET (and sends `Authorization: Bearer
+// $CRON_SECRET` itself once CRON_SECRET is set on the project). POST stays
+// so a manual curl, GitHub Actions or any other scheduler keeps working.
+const cron = (path: string, handler: RequestHandler) => {
+  router.get(path, handler);
+  router.post(path, handler);
+};
+
+cron("/sync-emails", runEmailSync);
+cron("/process-documents", runDocumentRetrySweep);
 // Big .docx/.pptx/.xlsx uploads — every ~10 min. Rewritten to its own
 // long-running function in vercel.json (api/index-large.ts).
-router.post("/index-large-documents", runLargeDocumentIndex);
+cron("/index-large-documents", runLargeDocumentIndex);
 // Deletes never-attached direct uploads from S3 — hourly.
-router.post("/sweep-uploads", runUploadSweep);
-router.post("/meeting-reminders", runMeetingReminders);
-router.post("/task-reminders", runTaskReminders);
-router.post("/booking-requests", runBookingRequestSweep);
-router.post("/sales-weekly-report", runSalesWeeklyReport);
+cron("/sweep-uploads", runUploadSweep);
+cron("/meeting-reminders", runMeetingReminders);
+cron("/task-reminders", runTaskReminders);
+cron("/booking-requests", runBookingRequestSweep);
+cron("/sales-weekly-report", runSalesWeeklyReport);
 // Management Accounts 15th-day deadline monitor — call daily (see cronController).
-router.post("/ma-deadlines", runMaDeadlines);
+cron("/ma-deadlines", runMaDeadlines);
 
 export default router;

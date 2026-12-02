@@ -16,6 +16,11 @@ import * as XLSX from "xlsx";
  * Everything returned is HTML-escaped here and sanitised again client-side.
  */
 
+/** Word/PowerPoint files bigger than this get Download only, no preview.
+ *  Default 25 MB; raise with OFFICE_PREVIEW_MAX_MB (needs function memory). */
+export const OFFICE_PREVIEW_MAX_BYTES =
+  (Number(process.env.OFFICE_PREVIEW_MAX_MB) || 25) * 1024 * 1024;
+
 export const OFFICE_PREVIEW_EXT = /\.(docx|doc|pptx|ppt)$/i;
 
 const esc = (s: string): string =>

@@ -27,8 +27,11 @@ export const SPREADSHEET_EXTENSIONS = [
   ".csv",
 ];
 
-/** Files bigger than this are not parsed in the request — Download only. */
-export const MAX_SPREADSHEET_PREVIEW_BYTES = 20 * 1024 * 1024;
+/** Files bigger than this are not parsed in the request — Download only.
+ *  Default 20 MB; raise with SPREADSHEET_PREVIEW_MAX_MB (parsing inflates the
+ *  file in memory, so raise the function's memory first). */
+export const MAX_SPREADSHEET_PREVIEW_BYTES =
+  (Number(process.env.SPREADSHEET_PREVIEW_MAX_MB) || 20) * 1024 * 1024;
 
 const MAX_SHEETS = 30;
 const MAX_ROWS = 1000;
