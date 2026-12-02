@@ -18,6 +18,9 @@ export interface IEmailIntegration extends Document {
   // BACKFILL_VERSION in emailSyncService.ts makes every mailbox run it again
   // (see backfillInternalAttachments).
   attachmentBackfillVersion?: number;
+  // Version of the older-outside-sender-mail catch-up this mailbox has finished
+  // (see backfillExternalInbox in emailSyncService.ts).
+  externalBackfillVersion?: number;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -44,6 +47,7 @@ const EmailIntegrationSchema = new Schema<IEmailIntegration>(
     lastError: { type: String },
     lastSyncedAt: { type: Date },
     attachmentBackfillVersion: { type: Number },
+    externalBackfillVersion: { type: Number },
   },
   { timestamps: true },
 );

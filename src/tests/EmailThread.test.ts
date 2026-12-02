@@ -121,3 +121,49 @@ describe("resolveReplyRecipients (reply-all)", () => {
     expect(r.ccIds).toEqual([]);
   });
 });
+
+describe("threads that began with an email from outside the hub", () => {
+  // BOB's mailbox received it; CAL's mailbox got a copy too (so she is Cc'd).
+  const extRoot: any = {
+    _id: "ext1",
+    receiverId: BOB,
+    externalSender: { email: "bank@example.com", name: "Example Bank" },
+    ccIds: [CAL],
+  };
+
+  it("lists only hub users as participants", () => {
+    expect(participantIdsOf(extRoot).sort()).toEqual([BOB, CAL].sort());
+    expect(isThreadParticipant(extRoot, BOB)).toBe(true);
+    expect(isThreadParticipant(extRoot, OUT)).toBe(false);
+  });
+
+  it("a reply goes to the outside sender and Cc's the other hub users", async () => {
+    thread = [{ _id: "ext1", receiverId: BOB }];
+    const r = await resolveReplyRecipients(extRoot, BOB);
+    expect(r.toId).toBeNull();
+    expect(r.toExternal).toEqual({
+      email: "bank@example.com",
+      name: "Example Bank",
+    });
+    expect(r.ccIds).toEqual([CAL]);
+    expect(r.replyToEmailId).toBe("ext1");
+  });
+
+  it("a Cc'd colleague replying also goes to the outside sender, with the mailbox owner Cc'd", async () => {
+    thread = [{ _id: "ext1", receiverId: BOB }];
+    const r = await resolveReplyRecipients(extRoot, CAL);
+    expect(r.toExternal?.email).toBe("bank@example.com");
+    expect(r.ccIds).toEqual([BOB]);
+  });
+
+  it("keeps going to the outside sender after hub replies, quoting the latest", async () => {
+    // My earlier reply has no receiverId (it went to an outside address).
+    thread = [
+      { _id: "ext1", receiverId: BOB },
+      { _id: "reply1", senderId: BOB, externalRecipient: { email: "bank@example.com" } },
+    ];
+    const r = await resolveReplyRecipients(extRoot, BOB);
+    expect(r.toExternal?.email).toBe("bank@example.com");
+    expect(r.replyToEmailId).toBe("reply1");
+  });
+});

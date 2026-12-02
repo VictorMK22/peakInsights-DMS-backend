@@ -632,7 +632,7 @@ export const getEmailAnalytics = async (
   try {
     const match =
       req.user?.role === "ceo" || req.user?.role === "tech"
-        ? {}
+        ? { senderId: { $exists: true } }
         : { senderId: req.user!.userId };
 
     const stats = await EmailLog.aggregate([

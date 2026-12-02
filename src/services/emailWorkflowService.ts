@@ -19,6 +19,7 @@ export async function sendTrackedEmail({
   receiverId,
   receiverEmail,
   receiverName,
+  receiverExternal,
   ccUsers,
   senderName,
   senderEmail,
@@ -50,7 +51,9 @@ export async function sendTrackedEmail({
   if (parentId) {
     const parent = await EmailLog.findById(replyToEmailId || parentId)
       .populate("senderId", "name")
-      .select("senderId subject body messageId references createdAt");
+      .select(
+        "senderId externalSender subject body messageId references createdAt",
+      );
 
     if (parent) {
       inReplyTo = parent.messageId;
@@ -58,7 +61,11 @@ export async function sendTrackedEmail({
         (v): v is string => !!v,
       );
       quoted = {
-        fromName: (parent.senderId as any)?.name ?? "Someone",
+        fromName:
+          (parent.senderId as any)?.name ??
+          parent.externalSender?.name ??
+          parent.externalSender?.email ??
+          "Someone",
         date: new Date(parent.createdAt).toLocaleString("en-US", {
           dateStyle: "medium",
           timeStyle: "short",
@@ -71,7 +78,11 @@ export async function sendTrackedEmail({
   // 1. create log FIRST
   const log = await EmailLog.create({
     senderId,
-    receiverId,
+    // A reply to an outside person has no hub user to point at.
+    receiverId: receiverId || undefined,
+    externalRecipient: receiverExternal
+      ? { email: receiverExternal.email, name: receiverExternal.name }
+      : undefined,
     toEmail: receiverEmail,
     ccIds: cc.length ? cc.map((c) => c._id) : undefined,
     ccEmails: cc.length ? cc.map((c) => c.email) : undefined,
@@ -86,7 +97,7 @@ export async function sendTrackedEmail({
     // CC'd people can follow it from their inbox right away.
     threadParticipantIds: parentId
       ? undefined
-      : [senderId, receiverId, ...cc.map((c) => c._id)],
+      : [senderId, receiverId, ...cc.map((c) => c._id)].filter(Boolean),
   });
 
   // A reply landed — bump the root thread's lastMessageAt so the
@@ -98,11 +109,14 @@ export async function sendTrackedEmail({
       hasReplies: true,
     });
     // Anyone newly added to the CC of this reply joins the conversation.
-    await addThreadParticipants(parentId, [
-      String(senderId),
-      String(receiverId),
-      ...cc.map((c) => c._id),
-    ]);
+    await addThreadParticipants(
+      parentId,
+      [
+        String(senderId),
+        ...(receiverId ? [String(receiverId)] : []),
+        ...cc.map((c) => c._id),
+      ],
+    );
   }
 
   try {
@@ -133,7 +147,7 @@ export async function sendTrackedEmail({
     await AuditLog.create({
       actorId: senderId,
       action: "email_sent",
-      targetUserId: receiverId,
+      targetUserId: receiverId || undefined,
       supervisorIdAtTime: supervisorId,
       details: { toEmail: receiverEmail, subject },
       ipAddress,
@@ -147,7 +161,7 @@ export async function sendTrackedEmail({
     await AuditLog.create({
       actorId: senderId,
       action: "email_failed",
-      targetUserId: receiverId,
+      targetUserId: receiverId || undefined,
       supervisorIdAtTime: supervisorId,
       details: { toEmail: receiverEmail, subject, error: log.error },
       ipAddress,

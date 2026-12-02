@@ -220,14 +220,18 @@ export interface SyncResult {
 
 async function syncOneMailbox(
   integration: IEmailIntegration,
-  opts: { backfillUntil?: number } = {},
+  opts: { backfillUntil?: number; deadline?: number } = {},
 ): Promise<SyncResult> {
+  // When this mailbox must stop starting new work (epoch ms). Keeps a run
+  // inside the function's time limit; whatever is left resumes next run.
+  const deadline = opts.deadline ?? Date.now() + SYNC_TIME_BUDGET_MS;
   const accessToken = await ensureFreshToken(integration);
   const accountId = integration.providerAccountId;
 
   // Two lookups: known clients (external comms) and known staff (internal
-  // comms) — this is the whole filter. Anything that matches neither is
-  // unrelated personal mail and is never logged.
+  // comms). They decide HOW a message is filed. Inbox mail that matches
+  // neither is still pulled in, as mail from an outside sender, so the hub
+  // inbox mirrors the Zoho inbox.
   // A client can have several addresses (CEO, manager, HR…) — mail to or from
   // any of them belongs to the same client thread.
   const clients = await ClientModel.find({
@@ -255,9 +259,6 @@ async function syncOneMailbox(
   let messagesFound = 0;
   let messagesSynced = 0;
 
-  if (clientByEmail.size === 0 && staffByEmail.size === 0)
-    return { messagesFound, messagesSynced };
-
   const folders = await listFolders(accessToken, accountId);
   const inbox = folders.find((f) =>
     /inbox/i.test(f.folderType || f.folderName),
@@ -268,6 +269,9 @@ async function syncOneMailbox(
     integration.lastSyncedAt?.getTime() ??
     Date.now() - 30 * 24 * 60 * 60 * 1000; // first run: last 30 days
   let newestSeen = sinceEpochMs;
+  // If a run stops early (budget below), the cursor must not move past the
+  // first message it didn't get to, or that mail would never be picked up.
+  let cursorCap = Number.POSITIVE_INFINITY;
 
   const targets: { folderId: string; direction: "inbound" | "outbound" }[] = [];
   if (inbox) targets.push({ folderId: inbox.folderId, direction: "inbound" });
@@ -276,12 +280,24 @@ async function syncOneMailbox(
   for (const target of targets) {
     let messages: ZohoMessageSummary[] = [];
     try {
-      messages = await listMessages(
-        accessToken,
-        accountId,
-        target.folderId,
-        sinceEpochMs,
-      );
+      messages =
+        target.direction === "inbound"
+          ? // The inbox carries every email now, so page through it rather
+            // than trusting one page to hold everything since the last sync.
+            await listSincePaged(
+              accessToken,
+              accountId,
+              target.folderId,
+              sinceEpochMs,
+            )
+          : await listMessages(
+              accessToken,
+              accountId,
+              target.folderId,
+              sinceEpochMs,
+            );
+      // Oldest first, so stopping early leaves only newer mail for next run.
+      messages.sort((a, b) => Number(a.receivedTime) - Number(b.receivedTime));
     } catch (err) {
       console.error(
         `Zoho sync: failed to list messages for ${integration.emailAddress} (${target.direction}):`,
@@ -310,7 +326,32 @@ async function syncOneMailbox(
 
       const clientId = clientByEmail.get(counterpart);
       const staffUserId = staffByEmail.get(counterpart);
-      if (!clientId && !staffUserId) continue; // unrelated mail — never logged
+
+      if (!clientId && !staffUserId) {
+        // Not a client or a colleague. Outgoing mail to strangers stays out of
+        // the hub; anything RECEIVED in the inbox is brought in.
+        if (target.direction !== "inbound") continue;
+        if (!counterpart || counterpart === integration.emailAddress.toLowerCase())
+          continue;
+        // Each new email costs a content (+ attachment) download. Out of
+        // time? Stop here and resume from this message on the next run.
+        if (Date.now() >= deadline) {
+          cursorCap = Math.min(cursorCap, Number(msg.receivedTime) - 1);
+          break;
+        }
+        messagesFound++;
+        const created = await syncExternalInboundMessage(
+          integration,
+          target.folderId,
+          msg,
+          counterpart,
+          accessToken,
+          accountId,
+        );
+        if (created) messagesSynced++;
+        newestSeen = Math.max(newestSeen, Number(msg.receivedTime));
+        continue;
+      }
 
       messagesFound++;
       let wasLogged = false;
@@ -340,6 +381,34 @@ async function syncOneMailbox(
       if (wasLogged) messagesSynced++;
 
       newestSeen = Math.max(newestSeen, Number(msg.receivedTime));
+    }
+  }
+
+  // One-time catch-up of older outside-sender mail (see backfillExternalInbox).
+  // Runs after new mail so it never delays it; resumes next run if unfinished.
+  if (
+    inbox &&
+    (integration.externalBackfillVersion ?? 0) < EXTERNAL_BACKFILL_VERSION
+  ) {
+    try {
+      const bf = await backfillExternalInbox(
+        integration,
+        accessToken,
+        accountId,
+        inbox.folderId,
+        clientByEmail,
+        staffByEmail,
+        deadline,
+      );
+      messagesSynced += bf.created;
+      if (bf.complete) {
+        integration.externalBackfillVersion = EXTERNAL_BACKFILL_VERSION;
+      }
+    } catch (err) {
+      console.error(
+        `Zoho sync: older-mail backfill failed for ${integration.emailAddress}:`,
+        err,
+      );
     }
   }
 
@@ -378,7 +447,9 @@ async function syncOneMailbox(
   }
 
   // Never park the cursor in the future, or new mail would be skipped until then.
-  integration.lastSyncedAt = new Date(Math.min(newestSeen, Date.now()));
+  integration.lastSyncedAt = new Date(
+    Math.min(newestSeen, cursorCap, Date.now()),
+  );
   integration.status = "connected";
   integration.lastError = undefined;
   await integration.save();
@@ -639,8 +710,8 @@ async function syncClientMessage(
 
 type LoggedEmailRef = {
   _id: unknown;
-  senderId: unknown;
-  receiverId: unknown;
+  senderId?: unknown; // absent for mail from outside the hub
+  receiverId?: unknown; // absent for a reply to someone outside the hub
   isRead?: boolean;
 };
 
@@ -788,6 +859,190 @@ async function reconcileInboxState(
   if (!byKey.size) return 0;
 
   return applyMailboxStateToLogs(uid, byKey, true);
+}
+
+// Vercel Pro lets the API function run up to 300s (see vercel.json). A run
+// stops starting new work after this much, leaving headroom to save state.
+const SYNC_TIME_BUDGET_MS = 240_000;
+
+// Older outside-sender mail is pulled in once per mailbox, going back this
+// many days (override with EXTERNAL_BACKFILL_DAYS). Bump the version to make
+// every mailbox do it again.
+const EXTERNAL_BACKFILL_VERSION = 1;
+const EXTERNAL_BACKFILL_DAYS = Number(process.env.EXTERNAL_BACKFILL_DAYS) || 90;
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** Every message newer than `since`, newest page first, following Zoho's paging. */
+async function listSincePaged(
+  accessToken: string,
+  accountId: string,
+  folderId: string,
+  since: number,
+  maxPages = 25,
+): Promise<ZohoMessageSummary[]> {
+  const all: ZohoMessageSummary[] = [];
+  for (let page = 0; page < maxPages; page++) {
+    const batch = await listMessages(
+      accessToken,
+      accountId,
+      folderId,
+      since,
+      200,
+      1 + page * 200,
+    );
+    all.push(...batch);
+    // listMessages drops anything not newer than `since`, so a short page
+    // means we have reached the boundary.
+    if (batch.length < 200) break;
+    await sleep(200); // stay inside Zoho's rate limits
+  }
+  return all;
+}
+
+/**
+ * One-time catch-up for inbox mail that arrived before outside senders were
+ * synced. Only handles mail from senders who are not clients or colleagues
+ * (that mail was always synced). Safe to repeat: already-stored emails are
+ * recognised and skipped. Newest first, so if time runs out the most useful
+ * mail is already in; returns complete=false and the next run continues.
+ */
+async function backfillExternalInbox(
+  integration: IEmailIntegration,
+  accessToken: string,
+  accountId: string,
+  inboxFolderId: string,
+  clientByEmail: Map<string, unknown>,
+  staffByEmail: Map<string, unknown>,
+  deadline: number,
+): Promise<{ created: number; complete: boolean }> {
+  const cutoff = Date.now() - EXTERNAL_BACKFILL_DAYS * 24 * 60 * 60 * 1000;
+  const messages = await listSincePaged(
+    accessToken,
+    accountId,
+    inboxFolderId,
+    cutoff,
+    100, // up to 20,000 messages
+  );
+  messages.sort((a, b) => Number(b.receivedTime) - Number(a.receivedTime));
+
+  const self = integration.emailAddress.toLowerCase();
+  let created = 0;
+  for (const msg of messages) {
+    if (Date.now() >= deadline) return { created, complete: false };
+
+    const candidates = extractAllEmails(msg.fromAddress);
+    // From a client or colleague: the normal sync owns these.
+    if (candidates.some((a) => clientByEmail.has(a) || staffByEmail.has(a)))
+      continue;
+    const sender = candidates[0] ?? extractCounterpartEmail(msg.fromAddress);
+    if (!sender || sender === self) continue;
+
+    if (
+      await syncExternalInboundMessage(
+        integration,
+        inboxFolderId,
+        msg,
+        sender,
+        accessToken,
+        accountId,
+      )
+    )
+      created++;
+  }
+  return { created, complete: true };
+}
+
+/**
+ * An email in a connected inbox from someone who is neither a client nor a
+ * colleague (suppliers, banks, newsletters, new enquiries…). It is stored
+ * without a hub sender — `externalSender` carries who it came from — and is
+ * delivered to the mailbox owner's hub inbox. Replying happens in Zoho.
+ * Returns true when a new email was stored.
+ */
+async function syncExternalInboundMessage(
+  integration: IEmailIntegration,
+  folderId: string,
+  msg: ZohoMessageSummary,
+  senderEmail: string,
+  accessToken: string,
+  accountId: string,
+): Promise<boolean> {
+  const sentMs = deliveredAtMs(msg);
+  // Same message-level key as internal mail: one email addressed to several
+  // connected mailboxes is stored once and shared, not once per mailbox.
+  const dedupeKey = computeMessageDedupeKey(msg);
+  const readInZoho = msg.isRead === true;
+
+  const existing = await EmailLog.findOne({ dedupeKey }).select(
+    "senderId receiverId isRead",
+  );
+  if (existing) {
+    await recordMailboxOwner(existing, integration.userId, readInZoho);
+    return false;
+  }
+
+  let body = "";
+  try {
+    body = await getMessageContent(
+      accessToken,
+      accountId,
+      folderId,
+      msg.messageId,
+    );
+  } catch (err) {
+    console.error(
+      `Zoho sync: failed to fetch content for message ${msg.messageId}:`,
+      err,
+    );
+  }
+
+  const attachments = await syncAttachments(
+    accessToken,
+    accountId,
+    folderId,
+    msg,
+    body,
+  );
+
+  try {
+    await EmailLog.create({
+      receiverId: integration.userId,
+      externalSender: {
+        email: senderEmail,
+        name: msg.senderName || undefined,
+      },
+      toEmail: integration.emailAddress,
+      toAddresses: extractAllEmails(msg.toAddress),
+      subject: msg.subject,
+      body: body || "(no content)",
+      bodyPreview: htmlToPreview(body || "(no content)"),
+      status: "sent",
+      isRead: readInZoho,
+      readAt: readInZoho ? new Date() : undefined,
+      sentAt: new Date(sentMs),
+      lastMessageAt: new Date(sentMs),
+      parentId: null,
+      source: "external_sync",
+      dedupeKey,
+      attachments: attachments.length ? attachments : undefined,
+    });
+    return true;
+  } catch (err: any) {
+    if (err?.code === 11000) {
+      // Another mailbox's sync stored the same message a moment ago — join it.
+      const winner = await EmailLog.findOne({ dedupeKey }).select(
+        "senderId receiverId isRead",
+      );
+      if (winner) await recordMailboxOwner(winner, integration.userId, readInZoho);
+    } else {
+      console.error(
+        `Zoho sync: failed to save external message ${msg.messageId}:`,
+        err,
+      );
+    }
+    return false;
+  }
 }
 
 async function syncInternalMessage(
@@ -1061,8 +1316,6 @@ export async function backfillOldEmails(
   const integrations = await EmailIntegrationModel.find({
     status: { $ne: "disconnected" },
   });
-  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-
   let failed = 0;
   let messagesScanned = 0;
   let emailsUpdated = 0;
@@ -1158,14 +1411,23 @@ export async function syncAllConnectedMailboxes(): Promise<{
   let messagesFound = 0;
   let messagesSynced = 0;
 
-  // The cron endpoint has a 60s serverless limit shared by ALL mailboxes.
-  // Backfill is only allowed in the first 30s of the run so it can never
-  // starve the normal "new mail" sync of mailboxes that come later.
+  // The cron endpoint's time limit (300s on Vercel Pro) is shared by ALL
+  // mailboxes. Attachment backfill is only allowed in the first 30s of the
+  // run so it can never starve the normal "new mail" sync of later mailboxes.
   const backfillUntil = Date.now() + 30_000;
+  const runDeadline = Date.now() + SYNC_TIME_BUDGET_MS;
 
-  for (const integration of integrations) {
+  for (let i = 0; i < integrations.length; i++) {
+    const integration = integrations[i];
     try {
-      const result = await syncOneMailbox(integration, { backfillUntil });
+      // Each mailbox gets an equal share of what time is left, so one with a
+      // big backlog can't starve the rest (unused time rolls forward).
+      const remaining = runDeadline - Date.now();
+      const slice = Math.max(15_000, remaining / (integrations.length - i));
+      const result = await syncOneMailbox(integration, {
+        backfillUntil,
+        deadline: Math.min(runDeadline, Date.now() + slice),
+      });
       messagesFound += result.messagesFound;
       messagesSynced += result.messagesSynced;
     } catch (err: any) {
@@ -1205,7 +1467,11 @@ export async function syncMyMailbox(
   });
   if (!integration) return null;
   try {
-    return await syncOneMailbox(integration);
+    // A person is waiting on the Sync button — keep it short; anything left
+    // (a big backlog, the older-mail catch-up) carries on in the next run.
+    return await syncOneMailbox(integration, {
+      deadline: Date.now() + 40_000,
+    });
   } catch (err: any) {
     integration.status = "error";
     integration.lastError = err?.message || "Unknown sync error";

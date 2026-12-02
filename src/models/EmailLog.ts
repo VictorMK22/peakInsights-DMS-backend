@@ -18,8 +18,20 @@ export interface IEmailAttachment {
 export interface IEmailLog extends Document {
   _id: mongoose.Types.ObjectId;
 
-  senderId: mongoose.Types.ObjectId;
-  receiverId: mongoose.Types.ObjectId;
+  // Absent only for mail that arrived from someone outside the hub (a person
+  // or service that is neither staff nor a client) — see `externalSender`.
+  senderId?: mongoose.Types.ObjectId;
+  // Absent only for a reply sent to someone outside the hub (see
+  // `externalRecipient`).
+  receiverId?: mongoose.Types.ObjectId;
+
+  // Who sent an email synced from a mailbox when they are not a hub user.
+  // Such an email has no `senderId`; the API presents this as the sender.
+  externalSender?: { email: string; name?: string };
+
+  // Who a hub user's reply was sent to when that person is not a hub user
+  // (the outside sender of the thread). No `receiverId` on those rows.
+  externalRecipient?: { email: string; name?: string };
 
   toEmail: string;
 
@@ -125,15 +137,43 @@ const EmailLogSchema = new Schema<IEmailLog>(
     senderId: {
       type: Schema.Types.ObjectId,
       ref: "User",
-      required: true,
+      // Only mail from outside the hub may omit it (then externalSender is set).
+      required: function (this: any) {
+        return !this.externalSender?.email;
+      },
       index: true,
+    },
+
+    externalSender: {
+      type: new Schema(
+        {
+          email: { type: String, required: true, lowercase: true, trim: true },
+          name: { type: String, trim: true },
+        },
+        { _id: false },
+      ),
+      default: undefined,
     },
 
     receiverId: {
       type: Schema.Types.ObjectId,
       ref: "User",
-      required: true,
+      // Only a reply to an outside person may omit it.
+      required: function (this: any) {
+        return !this.externalRecipient?.email;
+      },
       index: true,
+    },
+
+    externalRecipient: {
+      type: new Schema(
+        {
+          email: { type: String, required: true, lowercase: true, trim: true },
+          name: { type: String, trim: true },
+        },
+        { _id: false },
+      ),
+      default: undefined,
     },
 
     toEmail: {

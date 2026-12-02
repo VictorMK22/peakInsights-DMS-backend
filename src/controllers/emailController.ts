@@ -119,7 +119,28 @@ const notBroadcastDuplicate = {
 const serializeEmail = (e: any, full = false, viewerId?: string) => {
   const raw = typeof e.toObject === "function" ? e.toObject() : e;
   // Read receipts and the stored participant list stay server-side.
-  const { ccReadBy, threadParticipantIds: _participants, ...obj } = raw;
+  const {
+    ccReadBy,
+    threadParticipantIds: _participants,
+    externalSender,
+    externalRecipient,
+    ...obj
+  } = raw;
+
+  // Mail from outside the hub has no sender user. Present the real sender in
+  // the same shape the app already renders, and flag it so the UI knows there
+  // is nobody in the hub to reply to.
+  const externalParty = (p: { email: string; name?: string }) => ({
+    _id: `external:${p.email}`,
+    name: p.name || p.email,
+    email: p.email,
+    role: "external",
+  });
+  const hasExternalSender = !obj.senderId && !!externalSender?.email;
+  const hasExternalRecipient = !obj.receiverId && !!externalRecipient?.email;
+  if (hasExternalSender) obj.senderId = externalParty(externalSender);
+  if (hasExternalRecipient) obj.receiverId = externalParty(externalRecipient);
+  const isExternal = hasExternalSender || hasExternalRecipient;
 
   // `isRead` is the RECIPIENT's read state. For someone who only got this
   // email as a Cc (or joined the thread later) it is their own state that
@@ -139,6 +160,7 @@ const serializeEmail = (e: any, full = false, viewerId?: string) => {
   const attachments = presentAttachments(obj.attachments, obj.body);
   return {
     ...obj,
+    ...(isExternal ? { isExternal: true } : {}),
     isRead,
     body: full ? resolveCidImages(obj.body, obj.attachments) : obj.body,
     attachments: full
@@ -201,6 +223,9 @@ export const sendEmailDirect = async (
     // third party and bypass canSendTo entirely. Same rule sendMessage
     // already follows for Messages.
     let receiverId = bodyReceiverId;
+    // Set when the reply goes to someone outside the hub (the sender of an
+    // email that arrived from outside) instead of to a hub user.
+    let receiverExternal: { email: string; name?: string } | undefined;
 
     // Replies work like "reply all": anyone on the thread (sender,
     // recipient or anyone Cc'd) can reply. The reply goes To the person who
@@ -215,7 +240,7 @@ export const sendEmailDirect = async (
         return bail(404, "Parent email not found");
       }
       const threadFields =
-        "senderId receiverId ccIds threadParticipantIds parentId";
+        "senderId externalSender receiverId ccIds threadParticipantIds parentId";
       const parent = await EmailLog.findById(parentId).select(threadFields);
       if (!parent) {
         return bail(404, "Parent email not found");
@@ -231,7 +256,11 @@ export const sendEmailDirect = async (
         return bail(403, "Not part of this conversation");
       }
       const resolved = await resolveReplyRecipients(root, senderId);
-      receiverId = resolved.toId;
+      // For a thread that began outside the hub the reply goes to that
+      // outside person's address — always taken from the stored thread, never
+      // from the request, so a "reply" can't be redirected elsewhere.
+      receiverId = resolved.toId ?? undefined;
+      receiverExternal = resolved.toExternal;
       inheritedCcIds = resolved.ccIds;
       threadRootId = String(root._id);
       replyToEmailId = resolved.replyToEmailId;
@@ -247,10 +276,18 @@ export const sendEmailDirect = async (
       if (!allowed) return bail(403, message ?? "Not allowed");
     }
 
-    const [sender, receiver] = await Promise.all([
+    const [sender, receiverUser] = await Promise.all([
       User.findById(senderId).select("name email supervisorId").lean(),
-      User.findById(receiverId).select("name email").lean(),
+      receiverExternal
+        ? null
+        : User.findById(receiverId).select("name email").lean(),
     ]);
+    const receiver = receiverExternal
+      ? {
+          email: receiverExternal.email,
+          name: receiverExternal.name || receiverExternal.email,
+        }
+      : receiverUser;
 
     if (!receiver?.email) {
       return bail(404, "Recipient not found");
@@ -318,6 +355,7 @@ export const sendEmailDirect = async (
         receiverId,
         receiverEmail: receiver.email,
         receiverName: receiver.name,
+        receiverExternal,
         ccUsers,
         senderName: sender?.name,
         senderEmail: sender?.email,
@@ -423,6 +461,10 @@ const withEmailSearch = async (
         { bodyPreview: rx },
         { toEmail: rx },
         { ccEmails: rx },
+        // Mail from / replies to people outside the hub.
+        { "externalSender.email": rx },
+        { "externalSender.name": rx },
+        { "externalRecipient.email": rx },
         ...(personIds.length
           ? [
               { senderId: { $in: personIds } },
@@ -673,12 +715,20 @@ export const getEmailThread = async (
     // person would go To / Cc — so the UI can show it before they send.
     const reply = await resolveReplyRecipients(parent, userId);
     const people = await User.find({
-      _id: { $in: [...new Set([...participantIdsOf(parent), reply.toId])] },
+      _id: {
+        $in: [
+          ...new Set(
+            [...participantIdsOf(parent), reply.toId].filter(
+              (id): id is string => !!id,
+            ),
+          ),
+        ],
+      },
     })
       .select("name email role")
       .lean();
     const byId = new Map(people.map((u) => [String(u._id), u]));
-    const pick = (uid: string) => byId.get(uid);
+    const pick = (uid: string | null) => (uid ? byId.get(uid) : undefined);
 
     res.json({
       success: true,
@@ -689,7 +739,14 @@ export const getEmailThread = async (
           .map(pick)
           .filter((u): u is NonNullable<typeof u> => !!u),
         replyTo: {
-          to: pick(reply.toId) ?? null,
+          to: reply.toExternal
+            ? {
+                _id: `external:${reply.toExternal.email}`,
+                name: reply.toExternal.name || reply.toExternal.email,
+                email: reply.toExternal.email,
+                role: "external",
+              }
+            : (pick(reply.toId) ?? null),
           cc: reply.ccIds
             .map(pick)
             .filter((u): u is NonNullable<typeof u> => !!u),
@@ -734,7 +791,7 @@ export const markEmailRead = async (
     // Someone who was only Cc'd keeps their own read state, separate from
     // the recipient's — opening the email must not mark it read for them.
     if (
-      email.receiverId.toString() !== userId &&
+      String(email.receiverId) !== userId &&
       (email.ccIds ?? []).some((c) => String(c) === userId)
     ) {
       await EmailLog.updateOne(
@@ -745,7 +802,7 @@ export const markEmailRead = async (
       return;
     }
 
-    if (email.receiverId.toString() !== userId) {
+    if (String(email.receiverId) !== userId) {
       return res
         .status(403)
         .json({ success: false, message: "Not your email" });
@@ -922,7 +979,7 @@ export const getEmailAnalytics = async (
   try {
     const match =
       req.user?.role === "ceo" || req.user?.role === "tech"
-        ? {}
+        ? { senderId: { $exists: true } }
         : { senderId: req.user!.userId };
 
     const stats = await EmailLog.aggregate([

@@ -276,14 +276,6 @@ function wrap(title: string, body: string): string {
         <tr>
           <td style="padding:32px;">${body}</td>
         </tr>
-        <tr>
-          <td style="padding:20px 32px;border-top:1px solid #f1f5f9;background:#f8fafc;">
-            <p style="margin:0;font-size:12px;color:#94a3b8;line-height:1.6;">
-              This email was sent by PeakInsights Hub. If you didn't expect this, you can safely ignore it.<br />
-              © ${new Date().getFullYear()} PeakInsights. All rights reserved.
-            </p>
-          </td>
-        </tr>
       </table>
     </td></tr>
   </table>

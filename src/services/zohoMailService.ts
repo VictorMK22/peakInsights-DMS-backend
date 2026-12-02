@@ -133,6 +133,8 @@ export interface ZohoMessageSummary {
   messageId: string;
   subject: string;
   fromAddress: string;
+  /** Sender's display name as Zoho reports it (original casing), if any. */
+  senderName?: string;
   toAddress: string;
   ccAddress?: string; // other recipients — a client can be on the Cc line
   receivedTime: string; // epoch millis as string
@@ -193,6 +195,10 @@ export async function listMessages(
       messageId: String(m.messageId),
       subject: m.subject || "(no subject)",
       fromAddress: (m.fromAddress || "").toLowerCase(),
+      senderName:
+        typeof m.sender === "string" && m.sender.trim()
+          ? m.sender.trim()
+          : undefined,
       toAddress: (m.toAddress || "").toLowerCase(),
       ccAddress: (m.ccAddress || "").toLowerCase(),
       receivedTime: String(m.receivedTime),

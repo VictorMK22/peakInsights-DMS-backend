@@ -23,8 +23,10 @@ export const idOf = (v: any): string =>
 /** Every user in the thread, as strings (root email document or lean object). */
 export const participantIdsOf = (root: any): string[] => {
   const ids = new Set<string>();
-  ids.add(idOf(root.senderId));
-  ids.add(idOf(root.receiverId));
+  // No senderId / receiverId = the other side is outside the hub; there is no
+  // user to list for them.
+  if (root.senderId) ids.add(idOf(root.senderId));
+  if (root.receiverId) ids.add(idOf(root.receiverId));
   for (const c of root.ccIds ?? []) ids.add(idOf(c));
   for (const p of root.threadParticipantIds ?? []) ids.add(idOf(p));
   return [...ids];
@@ -42,7 +44,10 @@ export async function resolveReplyRecipients(
   root: any,
   replierId: string,
 ): Promise<{
-  toId: string;
+  /** The hub user the reply goes to — null when it goes to an outside person. */
+  toId: string | null;
+  /** Set instead of toId when the thread started with mail from outside the hub. */
+  toExternal?: { email: string; name?: string };
   ccIds: string[];
   replyToEmailId: string;
 }> {
@@ -52,6 +57,20 @@ export async function resolveReplyRecipients(
     .sort({ createdAt: -1 })
     .select("_id senderId receiverId")
     .lean();
+
+  // A thread that began with an email from outside the hub: the reply always
+  // goes back to that outside person, and everyone else on the thread is Cc'd.
+  if (root.externalSender?.email) {
+    return {
+      toId: null,
+      toExternal: {
+        email: root.externalSender.email,
+        name: root.externalSender.name || undefined,
+      },
+      ccIds: participantIdsOf(root).filter((id) => id !== String(replierId)),
+      replyToEmailId: String(last?._id ?? root._id),
+    };
+  }
 
   const lastSender = idOf(last?.senderId ?? root.senderId);
   const lastReceiver = idOf(last?.receiverId ?? root.receiverId);
