@@ -36,7 +36,7 @@ import {
 
 // Most people who can be on the Cc of one thread (replies inherit the whole
 // thread's Cc list, so this also bounds how large a thread's audience grows).
-const MAX_THREAD_CC = 30;
+export const MAX_THREAD_CC = 30;
 
 // Anyone can send to everyone (the hourly cap below still applies).
 const canBroadcast = (_role: string) => true;
@@ -94,7 +94,7 @@ const collectAttachments = async (req: AuthRequest) => {
 };
 
 /** ccIds can arrive as an array (JSON), a JSON string, or one id (multipart). */
-const parseIdList = (v: unknown): string[] => {
+export const parseIdList = (v: unknown): string[] => {
   if (Array.isArray(v)) return v.map(String);
   if (typeof v === "string" && v.trim()) {
     try {
@@ -651,10 +651,52 @@ export const getInboxEmails = async (
     const unreadByThread = new Map(
       unreadReplyCounts.map((r) => [r._id.toString(), r.count]),
     );
-    const emailsWithUnread = emails.map((e) => ({
-      ...serializeEmail(e, false, userId),
-      hasUnreadReplies: (unreadByThread.get(e._id.toString()) ?? 0) > 0,
-    }));
+    // A thread I started surfaces here only because someone replied. Showing my
+    // OWN original in the Inbox would list the same email in Sent and Inbox, so
+    // describe the row by the newest reply I RECEIVED instead (the card shows
+    // that; opening it still opens the whole thread).
+    const ownRootIds = emails
+      .filter((e) => idOf((e as any).senderId) === userId)
+      .map((e) => e._id);
+    const latestIncomingByThread = new Map<string, any>();
+    if (ownRootIds.length) {
+      const incoming = await EmailLog.find({
+        parentId: { $in: ownRootIds },
+        senderId: { $ne: me },
+        $or: [{ receiverId: me }, { ccIds: me }],
+      })
+        .populate("senderId", "name email role")
+        .sort({ sentAt: -1, createdAt: -1 });
+      for (const r of incoming) {
+        const key = String(r.parentId);
+        if (!latestIncomingByThread.has(key)) latestIncomingByThread.set(key, r);
+      }
+    }
+    const emailsWithUnread = emails.map((e) => {
+      const base = serializeEmail(e, false, userId);
+      const reply = latestIncomingByThread.get(e._id.toString());
+      const unreadReplies = unreadByThread.get(e._id.toString()) ?? 0;
+      if (!reply) {
+        return { ...base, hasUnreadReplies: unreadReplies > 0 };
+      }
+      const r = serializeEmail(reply, false, userId);
+      return {
+        ...base,
+        // The row itself is the reply, so its own read state says it all.
+        isRead: unreadReplies === 0,
+        hasUnreadReplies: false,
+        latestIncoming: {
+          senderId: r.senderId,
+          subject: r.subject || base.subject,
+          body: r.body,
+          attachments: r.attachments,
+          sentAt: r.sentAt,
+          createdAt: r.createdAt,
+          source: r.source,
+          isRead: unreadReplies === 0,
+        },
+      };
+    });
 
     res.json({
       success: true,
@@ -1255,11 +1297,11 @@ export const sendBroadcast = async (
 // as a one-to-one email, so nobody can be reached through this that
 // couldn't be emailed directly.
 // =====================================================
-const GROUP_MAX_RECIPIENTS =
+export const GROUP_MAX_RECIPIENTS =
   Number(process.env.EMAIL_GROUP_MAX_RECIPIENTS ?? 50);
 
 /** recipientIds arrives as a JSON array, a repeated field, or CSV (multipart). */
-const parseRecipientIds = (raw: unknown): string[] => {
+export const parseRecipientIds = (raw: unknown): string[] => {
   let list: unknown = raw;
   if (typeof raw === "string") {
     const s = raw.trim();
@@ -1281,7 +1323,7 @@ const parseRecipientIds = (raw: unknown): string[] => {
 };
 
 /** A list of plain strings arriving as a JSON array, repeated field, or CSV. */
-const parseStringList = (raw: unknown): string[] => {
+export const parseStringList = (raw: unknown): string[] => {
   let list: unknown = raw;
   if (typeof raw === "string") {
     const t = raw.trim();

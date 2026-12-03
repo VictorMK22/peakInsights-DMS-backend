@@ -10,6 +10,7 @@ import {
   runBookingRequestSweep,
   runSalesWeeklyReport,
   runMaDeadlines,
+  runScheduledEmails,
 } from "../controllers/cronController";
 
 const router = Router();
@@ -24,6 +25,8 @@ const cron = (path: string, handler: RequestHandler) => {
 };
 
 cron("/sync-emails", runEmailSync);
+// Sends emails whose scheduled time has arrived — call EVERY MINUTE.
+cron("/send-scheduled-emails", runScheduledEmails);
 cron("/process-documents", runDocumentRetrySweep);
 // Big .docx/.pptx/.xlsx uploads — every ~10 min. Rewritten to its own
 // long-running function in vercel.json (api/index-large.ts).

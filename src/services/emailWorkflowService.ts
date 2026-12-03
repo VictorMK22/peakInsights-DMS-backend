@@ -153,10 +153,18 @@ export async function sendTrackedEmail({
       ipAddress,
       userAgent,
     });
+    return log;
   } catch (err: any) {
     log.status = "failed";
     log.error = err?.message || "Unknown email error";
     await log.save();
+    // Lets a caller that isn't the request handler (the scheduled-send cron)
+    // point at the failed row the user can Resend from Sent.
+    try {
+      (err as any).emailLogId = String(log._id);
+    } catch {
+      /* frozen error object — not important */
+    }
 
     await AuditLog.create({
       actorId: senderId,

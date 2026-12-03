@@ -16,6 +16,7 @@ import { ClientEmailModel } from "../models/ClientEmail";
 import { User } from "../models/User";
 import { EmailLog } from "../models/EmailLog";
 import { uploadBufferToS3, isS3Configured } from "./s3Storage";
+import { getCompanyGroupAddress } from "./emailService";
 import {
   refreshZohoAccessToken,
   listFolders,
@@ -189,6 +190,46 @@ async function findLoggedCopy(opts: {
       ),
     ) ?? null
   );
+}
+
+/** An announcement sent from the hub is ALREADY stored once per recipient (each
+ *  with their own read state and reply thread). It also goes out as one real
+ *  email to the company group address, and the group fans a copy into every
+ *  member's mailbox — "<Sender> via PeakInsights Hub", sent FROM the group
+ *  address. The sync used to log that fanned-out copy as a brand-new email
+ *  (its sender looks like the hub's shared address, so it never matched the
+ *  announcement's real sender), giving everyone the same minutes twice.
+ *
+ *  This recognises that copy and returns the announcement row it belongs to, so
+ *  the caller can skip it. Matches only on the group address, the subject and
+ *  the send time, never on who the sender is. */
+async function findBroadcastCopy(
+  integration: IEmailIntegration,
+  msg: ZohoMessageSummary,
+): Promise<LoggedEmailRef | null> {
+  const group = getCompanyGroupAddress().trim().toLowerCase();
+  if (!group) return null;
+  const involved = [
+    ...extractAllEmails(msg.fromAddress),
+    ...extractAllEmails(msg.toAddress),
+    ...extractAllEmails(msg.ccAddress ?? ""),
+  ];
+  if (!involved.includes(group)) return null;
+
+  const whenMs = deliveredAtMs(msg);
+  const win = {
+    $gte: new Date(whenMs - DUPLICATE_WINDOW_MS),
+    $lte: new Date(whenMs + DUPLICATE_WINDOW_MS),
+  };
+  const uid = integration.userId;
+  return EmailLog.findOne({
+    parentId: null,
+    broadcastId: { $exists: true },
+    // This mailbox's owner either received the announcement or sent it.
+    $or: [{ receiverId: uid }, { senderId: uid }],
+    subject: new RegExp(`^${escapeRegexSync(msg.subject.trim())}$`, "i"),
+    $and: [{ $or: [{ sentAt: win }, { createdAt: win }] }],
+  }).select("senderId receiverId isRead");
 }
 
 /** Plain-text preview of an HTML email body: drops <style>/<script>/<head>,
@@ -982,6 +1023,13 @@ async function syncExternalInboundMessage(
     return false;
   }
 
+  // The group-address copy of an announcement sent from the hub: already stored.
+  const announcement = await findBroadcastCopy(integration, msg);
+  if (announcement) {
+    await recordMailboxOwner(announcement, integration.userId, readInZoho);
+    return false;
+  }
+
   let body = "";
   try {
     body = await getMessageContent(
@@ -1073,6 +1121,13 @@ async function syncInternalMessage(
   }).select("senderId receiverId isRead");
   if (existing) {
     await recordMailboxOwner(existing, integration.userId, readInZoho);
+    return false;
+  }
+
+  // The group-address copy of an announcement sent from the hub: already stored.
+  const announcement = await findBroadcastCopy(integration, msg);
+  if (announcement) {
+    await recordMailboxOwner(announcement, integration.userId, readInZoho);
     return false;
   }
 

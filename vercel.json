@@ -27,6 +27,10 @@
       "schedule": "*/5 * * * *"
     },
     {
+      "path": "/api/cron/send-scheduled-emails",
+      "schedule": "* * * * *"
+    },
+    {
       "path": "/api/cron/process-documents",
       "schedule": "*/5 * * * *"
     },

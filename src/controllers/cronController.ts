@@ -22,6 +22,7 @@ import { sendSalesWeeklyReportEmail } from "../services/emailService";
 import { sweepBookingRequests } from "../services/bookingService";
 import { scheduleErrorReport } from "../services/errorReportService";
 import { runMaDeadlineMonitor } from "../services/maTrackingService";
+import { processDueScheduledEmails } from "../services/scheduledEmailService";
 
 // ═════════════════════════════════════════════════════════════════
 // These endpoints replace the BullMQ-queued background jobs used
@@ -328,5 +329,54 @@ export const runMaDeadlines = async (_req: Request, res: Response) => {
       context: { kind: "cron", method: "POST", route: "/api/cron/ma-deadlines" },
     });
     res.status(500).json({ success: false, message: "MA deadline monitor failed" });
+  }
+};
+
+/**
+ * POST /api/cron/send-scheduled-emails — call EVERY MINUTE.
+ *
+ * Sends the emails people scheduled for later (Emails → "Schedule send") whose
+ * time has arrived. Precision is therefore within about a minute of the chosen
+ * time. A run is cheap when nothing is due. Like the email sync, add ?async=1
+ * for schedulers that give up after 30 s: it replies 202 immediately and
+ * keeps sending in the background (waitUntil).
+ */
+export const runScheduledEmails = async (req: Request, res: Response) => {
+  if (req.query.async === "1") {
+    const job = processDueScheduledEmails()
+      .then((s) => {
+        if (s.processed || s.staleFailed)
+          console.log("Cron scheduled emails (async):", JSON.stringify(s));
+      })
+      .catch((err) => {
+        console.error("Cron scheduled emails (async) failed:", err);
+        scheduleErrorReport({
+          source: "server",
+          error: err,
+          title: "Scheduled email send failed",
+          context: {
+            kind: "cron",
+            method: "POST",
+            route: "/api/cron/send-scheduled-emails",
+          },
+        });
+      });
+    waitUntil(job);
+    res.status(202).json({ success: true, message: "Scheduled send started" });
+    return;
+  }
+
+  try {
+    const summary = await processDueScheduledEmails();
+    res.json({
+      success: true,
+      message: `Scheduled emails: ${summary.sent} sent, ${summary.failed} failed`,
+      ...summary,
+    });
+  } catch (err) {
+    console.error("Cron scheduled emails failed:", err);
+    res
+      .status(500)
+      .json({ success: false, message: "Scheduled email run failed" });
   }
 };

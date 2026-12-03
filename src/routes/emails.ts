@@ -17,6 +17,13 @@ import {
   presignAttachmentUploads,
   getEmailContacts,
 } from "../controllers/emailController";
+import {
+  createScheduledEmail,
+  listScheduledEmails,
+  updateScheduledEmail,
+  cancelScheduledEmail,
+  sendScheduledEmailNow,
+} from "../controllers/scheduledEmailController";
 import { emailUpload } from "../middleware/emailUpload";
 
 const router = Router();
@@ -30,6 +37,12 @@ router.get("/broadcast/audience", getBroadcastAudience);
 router.post("/broadcast", emailUpload, sendBroadcast);
 router.post("/group", emailUpload, sendToSelected);
 router.post("/team", emailUpload, sendToTeam);
+// Scheduled send — JSON only (attachments are already in S3 as `uploads`).
+router.post("/schedule", createScheduledEmail);
+router.get("/scheduled", listScheduledEmails);
+router.patch("/scheduled/:id", updateScheduledEmail);
+router.delete("/scheduled/:id", cancelScheduledEmail);
+router.post("/scheduled/:id/send-now", sendScheduledEmailNow);
 router.get("/sent", getSentEmails);
 router.get("/inbox", getInboxEmails);
 router.post("/sync-now", syncEmailsNow);
