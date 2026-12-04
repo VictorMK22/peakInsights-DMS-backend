@@ -8,6 +8,13 @@ import mongoose, { Schema, Document } from "mongoose";
 // explicit reveal endpoint.
 export interface IClientExtraField extends Document {
   clientId: mongoose.Types.ObjectId;
+  /**
+   * Optional section this row belongs to (e.g. "KRA iTax – Branch 2"). Rows
+   * that share a group are shown together as one card with any number of
+   * fields (username, password, PIN, …). Standard-template rows and older
+   * free-form entries have no group.
+   */
+  group?: string;
   label: string;
   /** Plain text, or an encrypted "iv:tag:cipher" payload when isSecret. */
   value: string;
@@ -21,6 +28,7 @@ export interface IClientExtraField extends Document {
 const ClientExtraFieldSchema = new Schema<IClientExtraField>(
   {
     clientId: { type: Schema.Types.ObjectId, ref: "Client", required: true },
+    group: { type: String, trim: true, maxlength: 100 },
     label: { type: String, required: true, trim: true, maxlength: 100 },
     value: { type: String, required: true, maxlength: 4000 },
     isSecret: { type: Boolean, default: false },

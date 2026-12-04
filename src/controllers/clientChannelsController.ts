@@ -12,6 +12,8 @@ import { ClientCallModel } from "../models/ClientCall";
 import { TaskModel } from "../models/Task";
 import { calculateTAT, formatTAT } from "../utils/tatCalculator";
 import { withAuthorFallback } from "../services/departedStaffService";
+import { ClientModel } from "../models/Client";
+import { notifyCeoOfSalesActivity } from "../utils/notifyCeo";
 
 /**
  * How long the lead has been idle waiting on this meeting: from when the
@@ -38,17 +40,49 @@ const authorized = async (req: AuthRequest) =>
 // NOTES — simple running log, separate from sales-stage notes
 // ═══════════════════════════════════════════════════════════════
 
+/** Id the notes tab uses for the client's profile note (Client.notes). */
+const PROFILE_NOTE_ID = "profile";
+
 export const getClientNotes = async (req: AuthRequest, res: Response) => {
   if (!(await authorized(req)))
     return res.status(403).json({ success: false, message: "Access denied" });
-  const notes = await ClientNoteModel.find({ clientId: req.params.id })
-    .populate("authorId", "name role profilePicture")
-    .sort({ createdAt: -1 })
-    .lean();
-  return res.json({
-    success: true,
-    data: { notes: notes.map((n) => withAuthorFallback(n)) },
-  });
+  const [notes, client] = await Promise.all([
+    ClientNoteModel.find({ clientId: req.params.id })
+      .populate("authorId", "name role profilePicture")
+      .populate("editedBy", "name")
+      .sort({ createdAt: -1 })
+      .lean(),
+    ClientModel.findById(req.params.id)
+      .select("notes notesUpdatedAt notesUpdatedBy createdAt createdBy")
+      .populate("notesUpdatedBy", "name role profilePicture")
+      .populate("createdBy", "name role profilePicture")
+      .lean(),
+  ]);
+
+  const list: any[] = notes.map((n) => withAuthorFallback(n));
+
+  // The note typed on the client's profile (when the client/lead was added,
+  // or later via "edit client") lives on the Client itself, not in the notes
+  // collection. Surface it here so the profile and the Notes tab always agree.
+  if (client?.notes?.trim()) {
+    const when = client.notesUpdatedAt ?? client.createdAt;
+    list.push(
+      withAuthorFallback({
+        _id: PROFILE_NOTE_ID,
+        body: client.notes,
+        isProfileNote: true,
+        createdAt: when,
+        updatedAt: when,
+        authorId: client.notesUpdatedBy ?? client.createdBy,
+      }),
+    );
+    list.sort(
+      (a, b) =>
+        new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
+    );
+  }
+
+  return res.json({ success: true, data: { notes: list } });
 };
 
 export const createClientNote = async (req: AuthRequest, res: Response) => {
@@ -70,13 +104,111 @@ export const createClientNote = async (req: AuthRequest, res: Response) => {
     action: "note_added",
     summary: `Added note: "${body.trim().slice(0, 200)}"`,
   });
+  await notifyCeoOfSalesActivity(req, {
+    clientId: req.params.id,
+    type: "client_note",
+    what: "added a note",
+    excerpt: body,
+  });
   const populated = await note.populate("authorId", "name role profilePicture");
   return res.status(201).json({ success: true, data: { note: populated } });
+};
+
+// PUT /clients/:id/notes/:noteId  { body }
+// Edits a note and stamps when (and by whom). The author or the CEO may edit a
+// note; the profile note follows the same rule as "edit client" (CEO, or a
+// sales person with access to the client).
+export const updateClientNote = async (req: AuthRequest, res: Response) => {
+  if (!(await authorized(req)))
+    return res.status(403).json({ success: false, message: "Access denied" });
+  const { body } = req.body as { body: string };
+  const text = typeof body === "string" ? body.trim() : "";
+  if (!text)
+    return res
+      .status(400)
+      .json({ success: false, message: "Note body is required" });
+
+  const { role, userId } = req.user!;
+  const now = new Date();
+
+  if (req.params.noteId === PROFILE_NOTE_ID) {
+    if (role !== "ceo" && role !== "sales_person")
+      return res.status(403).json({
+        success: false,
+        message: "Only the CEO or the sales person can edit this note",
+      });
+    const before = await ClientModel.findById(req.params.id).select("notes");
+    if (!before) return res.status(404).json({ success: false });
+    if ((before.notes ?? "").trim() === text)
+      return res.json({ success: true, data: { unchanged: true } });
+    await ClientModel.updateOne(
+      { _id: req.params.id },
+      { $set: { notes: text, notesUpdatedAt: now, notesUpdatedBy: userId } },
+    );
+    await logClientActivity(req, {
+      clientId: req.params.id,
+      category: "note",
+      action: "note_updated",
+      summary: `Updated profile note: "${text.slice(0, 200)}"`,
+    });
+    await notifyCeoOfSalesActivity(req, {
+      clientId: req.params.id,
+      type: "client_note",
+      what: "updated a note",
+      excerpt: text,
+    });
+    return res.json({ success: true, data: { editedAt: now } });
+  }
+
+  if (!mongoose.Types.ObjectId.isValid(req.params.noteId))
+    return res.status(404).json({ success: false });
+  const note = await ClientNoteModel.findOne({
+    _id: req.params.noteId,
+    clientId: req.params.id,
+  });
+  if (!note) return res.status(404).json({ success: false });
+  if (role !== "ceo" && String(note.authorId) !== userId)
+    return res.status(403).json({
+      success: false,
+      message: "You can only edit your own notes",
+    });
+  if (note.body === text)
+    return res.json({ success: true, data: { unchanged: true } });
+
+  note.body = text;
+  note.editedAt = now;
+  note.editedBy = new mongoose.Types.ObjectId(userId);
+  await note.save();
+  await logClientActivity(req, {
+    clientId: req.params.id,
+    category: "note",
+    action: "note_updated",
+    summary: `Updated note: "${text.slice(0, 200)}"`,
+  });
+  await notifyCeoOfSalesActivity(req, {
+    clientId: req.params.id,
+    type: "client_note",
+    what: "updated a note",
+    excerpt: text,
+  });
+  const populated = await note.populate([
+    { path: "authorId", select: "name role profilePicture" },
+    { path: "editedBy", select: "name" },
+  ]);
+  return res.json({ success: true, data: { note: populated } });
 };
 
 export const deleteClientNote = async (req: AuthRequest, res: Response) => {
   if (!(await authorized(req)))
     return res.status(403).json({ success: false, message: "Access denied" });
+  if (
+    req.params.noteId === PROFILE_NOTE_ID ||
+    !mongoose.Types.ObjectId.isValid(req.params.noteId)
+  )
+    return res.status(400).json({
+      success: false,
+      message: "This note is part of the client's details and can't be deleted here",
+    });
   const removedNote = await ClientNoteModel.findOneAndDelete({
     _id: req.params.noteId,
     clientId: req.params.id,
@@ -213,6 +345,12 @@ export const createClientMeeting = async (req: AuthRequest, res: Response) => {
     summary: `Logged meeting "${title.trim()}" for ${new Date(scheduledAt).toISOString()}`,
     details: { location, attendees: meeting.attendees },
   });
+  await notifyCeoOfSalesActivity(req, {
+    clientId: req.params.id,
+    type: "client_meeting",
+    what: "logged a meeting",
+    excerpt: title,
+  });
   const populated = await meeting.populate(
     "authorId",
     "name role profilePicture",
@@ -312,6 +450,16 @@ export const updateClientMeeting = async (req: AuthRequest, res: Response) => {
         : body.status === "done"
           ? `Marked meeting "${existing.title}" as done`
           : `Commented on meeting "${existing.title}": "${(comment ?? "").slice(0, 200)}"`,
+    });
+    await notifyCeoOfSalesActivity(req, {
+      clientId: req.params.id,
+      type: "client_meeting",
+      what: dateChanged
+        ? `rescheduled meeting "${existing.title}"`
+        : body.status === "done"
+          ? `marked meeting "${existing.title}" as done`
+          : `commented on meeting "${existing.title}"`,
+      excerpt: comment,
     });
     const populated = await existing.populate(
       "authorId",
@@ -422,6 +570,12 @@ export const createClientCall = async (req: AuthRequest, res: Response) => {
     category: "call",
     action: "call_logged",
     summary: `Logged ${direction} call${durationMinutes ? ` (${durationMinutes} min)` : ""}: "${summary.trim().slice(0, 200)}"`,
+  });
+  await notifyCeoOfSalesActivity(req, {
+    clientId: req.params.id,
+    type: "client_call",
+    what: `logged an ${direction} call`,
+    excerpt: summary,
   });
   const populated = await call.populate("authorId", "name role profilePicture");
   return res.status(201).json({ success: true, data: { call: populated } });

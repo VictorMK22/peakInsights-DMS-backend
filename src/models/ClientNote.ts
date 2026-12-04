@@ -6,6 +6,9 @@ export interface IClientNote extends Document {
   authorId: mongoose.Types.ObjectId;
   formerAuthor?: IFormerAuthor; // snapshot once the author's account is gone
   body: string;
+  /** Set whenever the body is changed after creation. */
+  editedAt?: Date;
+  editedBy?: mongoose.Types.ObjectId;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -16,6 +19,8 @@ const ClientNoteSchema = new Schema<IClientNote>(
     authorId: { type: Schema.Types.ObjectId, ref: "User", required: true },
     formerAuthor: { type: FormerAuthorSchema },
     body: { type: String, required: true, trim: true },
+    editedAt: { type: Date },
+    editedBy: { type: Schema.Types.ObjectId, ref: "User" },
   },
   { timestamps: true },
 );

@@ -16,6 +16,7 @@ import {
 import { getLocalFileUrl } from "../middleware/upload";
 import { withAuthorFallback } from "../services/departedStaffService";
 import { createNotification } from "../services/notificationService";
+import { notifyCeoOfSalesActivity } from "../utils/notifyCeo";
 import { syncMyMailbox } from "../services/emailSyncService";
 import { EmailIntegrationModel } from "../models/EmailIntegration";
 import { getAccountantSupervisorIds } from "../utils/accountantSupervisors";
@@ -236,6 +237,8 @@ export const createClient = async (req: AuthRequest, res: Response) => {
       industry,
       address,
       notes,
+      notesUpdatedAt: notes?.trim() ? new Date() : undefined,
+      notesUpdatedBy: notes?.trim() ? req.user!.userId : undefined,
       createdBy: req.user!.userId,
       assignedTo: salesPersonCreating ? [req.user!.userId] : [],
       assignedAt: salesPersonCreating ? new Date() : undefined,
@@ -1077,6 +1080,14 @@ export const updateClient = async (req: AuthRequest, res: Response) => {
       emailFields.additionalEmails = extra.value;
     }
 
+    // Record when the profile note changed and who changed it.
+    const notesChanged =
+      notes !== undefined &&
+      String(notes ?? "").trim() !== String(before.notes ?? "").trim();
+    const notesStamp = notesChanged
+      ? { notesUpdatedAt: new Date(), notesUpdatedBy: req.user!.userId }
+      : {};
+
     const client = await ClientModel.findByIdAndUpdate(
       req.params.id,
       {
@@ -1089,6 +1100,7 @@ export const updateClient = async (req: AuthRequest, res: Response) => {
           industry,
           address,
           notes,
+          ...notesStamp,
         },
       },
       { new: true, runValidators: true },
@@ -1117,6 +1129,13 @@ export const updateClient = async (req: AuthRequest, res: Response) => {
         action: "client_updated",
         summary: `Updated client details: ${Object.keys(changes).join(", ")}`,
         details: { changes },
+      });
+    if (notesChanged)
+      await notifyCeoOfSalesActivity(req, {
+        clientId: String(client._id),
+        type: "client_note",
+        what: "updated a note",
+        excerpt: String(notes ?? ""),
       });
     res.json({ success: true, data: { client } });
     return;
@@ -2012,6 +2031,17 @@ export const updateClientStage = async (req: AuthRequest, res: Response) => {
         console.error("❌ client_won notify failed:", err);
       }
     }
+
+    // Every other pipeline move by a sales person is surfaced to the CEO too.
+    // (A fresh win with no accountant yet already sent its own, more specific
+    // "allocate an accountant" notice above.)
+    if (!(justWon && !client.allocatedAccountant))
+      await notifyCeoOfSalesActivity(req, {
+        clientId: String(client._id),
+        type: "client_stage",
+        what: `moved the sales stage to "${String(stage).replace(/_/g, " ")}"`,
+        excerpt: note,
+      });
 
     const populated = await client.populate([
       { path: "assignedTo", select: "name email role profilePicture" },

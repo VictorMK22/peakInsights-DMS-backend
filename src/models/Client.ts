@@ -49,6 +49,10 @@ export interface IClient extends Document {
   industry?: string;
   address?: string;
   notes?: string;
+  // When the profile note above was last written, and by whom. Older clients
+  // don't have these; readers fall back to createdAt / createdBy.
+  notesUpdatedAt?: Date;
+  notesUpdatedBy?: mongoose.Types.ObjectId;
   createdBy: mongoose.Types.ObjectId;
   assignedTo: mongoose.Types.ObjectId[];
   assignedAt?: Date;
@@ -124,6 +128,8 @@ const ClientSchema = new Schema<IClient>(
     industry: { type: String, trim: true },
     address: { type: String, trim: true },
     notes: { type: String },
+    notesUpdatedAt: { type: Date },
+    notesUpdatedBy: { type: Schema.Types.ObjectId, ref: "User" },
     createdBy: { type: Schema.Types.ObjectId, ref: "User", required: true },
     assignedTo: [{ type: Schema.Types.ObjectId, ref: "User" }],
     assignedAt: { type: Date },

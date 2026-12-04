@@ -38,6 +38,7 @@ import {
 import {
   getClientNotes,
   createClientNote,
+  updateClientNote,
   deleteClientNote,
   getClientMeetings,
   createClientMeeting,
@@ -60,6 +61,9 @@ import {
 import {
   getClientExtraInfo,
   createClientExtraField,
+  createClientExtraGroup,
+  renameClientExtraGroup,
+  deleteClientExtraGroup,
   updateClientExtraField,
   deleteClientExtraField,
   revealClientExtraField,
@@ -146,6 +150,7 @@ router.delete("/:id/whatsapp/:messageId", deleteClientWhatsappMessage);
 // Notes — quick running log, separate from sales-stage notes
 router.get("/:id/notes", getClientNotes);
 router.post("/:id/notes", createClientNote);
+router.put("/:id/notes/:noteId", updateClientNote);
 router.delete("/:id/notes/:noteId", deleteClientNote);
 
 // Meetings
@@ -173,6 +178,11 @@ router.get("/:id/tasks", getClientTasks);
 // CEO, assigned accountant(s) and the winning sales person (see controller)
 router.get("/:id/extra-info", getClientExtraInfo);
 router.post("/:id/extra-info", createClientExtraField);
+// A whole section (name + any number of label/value rows) in one call. These
+// sit before the "/:fieldId" routes so "group" is never read as a field id.
+router.post("/:id/extra-info/group", createClientExtraGroup);
+router.put("/:id/extra-info-groups", renameClientExtraGroup);
+router.delete("/:id/extra-info-groups", deleteClientExtraGroup);
 router.put("/:id/extra-info/:fieldId", updateClientExtraField);
 router.delete("/:id/extra-info/:fieldId", deleteClientExtraField);
 router.get("/:id/extra-info/:fieldId/reveal", revealClientExtraField);
