@@ -341,13 +341,26 @@ export const createClientExtraGroup = async (
         .status(access.status)
         .json({ success: false, message: access.message });
 
-    const group =
+    let group =
       typeof req.body?.group === "string" ? req.body.group.trim() : "";
-    if (!group || group.length > 100)
+    if (group.length > 100)
       return res.status(400).json({
         success: false,
-        message: "Section name is required (max 100 characters)",
+        message: "Section name is too long (max 100 characters)",
       });
+    // No name given (e.g. just a username + password): call it "Login N",
+    // numbering after the highest one this client already has.
+    if (!group) {
+      const existing = await ClientExtraFieldModel.distinct("group", {
+        clientId: req.params.id,
+        group: /^Login \d+$/,
+      });
+      const highest = existing.reduce(
+        (max: number, g: string) => Math.max(max, Number(g.slice(6)) || 0),
+        0,
+      );
+      group = `Login ${highest + 1}`;
+    }
 
     const rawFields: unknown[] = Array.isArray(req.body?.fields)
       ? req.body.fields
