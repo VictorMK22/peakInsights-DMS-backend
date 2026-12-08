@@ -5,8 +5,19 @@ import {
   downloadFromS3,
   getSignedFileUrl,
   headObject,
+  S3NotConfiguredError,
 } from "../services/s3Storage";
 import { ensureStoredFile } from "../utils/missingFile";
+
+/** A clear 503 when file storage isn't configured, instead of a bare 500. */
+function storageUnavailable(res: Response, err: unknown): boolean {
+  if (!(err instanceof S3NotConfiguredError)) return false;
+  res.status(503).json({
+    success: false,
+    message: "File storage is temporarily unavailable. Please try again later.",
+  });
+  return true;
+}
 import {
   buildSpreadsheetPreview,
   isSpreadsheetFile,
@@ -92,6 +103,7 @@ export const serveFile = async (req: Request, res: Response): Promise<void> => {
     res.redirect(302, s3Url);
   } catch (err) {
     console.error("serveFile error:", err);
+    if (storageUnavailable(res, err)) return;
     res.status(500).json({ success: false });
   }
 };
@@ -165,6 +177,7 @@ export const serveSheetPreview = async (
     });
   } catch (err) {
     console.error("serveSheetPreview error:", err);
+    if (storageUnavailable(res, err)) return;
     res.status(500).json({ success: false, message: "Could not preview file" });
   }
 };
@@ -228,6 +241,7 @@ export const serveOfficePreview = async (
     res.json({ success: true, type: "html", html: result.value });
   } catch (err) {
     console.error("serveOfficePreview error:", err);
+    if (storageUnavailable(res, err)) return;
     res.status(500).json({ success: false, message: "Could not preview file" });
   }
 };

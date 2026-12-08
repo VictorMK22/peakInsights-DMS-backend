@@ -27,23 +27,51 @@ import path from "path";
 // added in the Vercel dashboard. AWS_REGION is not on that reserved list.
 // ═════════════════════════════════════════════════════════════════
 
-export const s3 = new S3Client({
-  region: process.env.AWS_REGION!,
-  credentials: {
-    accessKeyId: process.env.S3_ACCESS_KEY!,
-    secretAccessKey: process.env.S3_SECRET_KEY!,
-  },
-});
+// Created on first use, NOT at import time. app.ts calls dotenv.config()
+// after its imports have run, so when the backend is run locally from a
+// .env file these variables are still undefined while modules load. Built
+// at import time, the client got `undefined` keys and every presign failed
+// with "Resolved credential object is not valid" (ERR-1026 / ERR-1027).
+// On Vercel the vars are real process env, which is why prod still worked.
+let client: S3Client | null = null;
 
-export const BUCKET = process.env.S3_BUCKET!;
+/** Thrown when S3 isn't configured; the error handler maps it to a 503. */
+export class S3NotConfiguredError extends Error {
+  status = 503;
+  statusCode = 503; // read by middleware/errorHandler
+  constructor(missing: string[]) {
+    super(`File storage is not configured: missing ${missing.join(", ")}`);
+    this.name = "S3NotConfiguredError";
+  }
+}
 
-export const isS3Configured = () =>
-  Boolean(
-    process.env.AWS_REGION &&
-    process.env.S3_ACCESS_KEY &&
-    process.env.S3_SECRET_KEY &&
-    process.env.S3_BUCKET,
-  );
+const REQUIRED = ["AWS_REGION", "S3_ACCESS_KEY", "S3_SECRET_KEY", "S3_BUCKET"];
+
+function missingS3Vars(): string[] {
+  return REQUIRED.filter((k) => !process.env[k]?.trim());
+}
+
+export function getS3(): S3Client {
+  if (client) return client;
+  const missing = missingS3Vars();
+  if (missing.length) throw new S3NotConfiguredError(missing);
+  client = new S3Client({
+    region: process.env.AWS_REGION!.trim(),
+    credentials: {
+      accessKeyId: process.env.S3_ACCESS_KEY!.trim(),
+      secretAccessKey: process.env.S3_SECRET_KEY!.trim(),
+    },
+  });
+  return client;
+}
+
+export function getBucket(): string {
+  const bucket = process.env.S3_BUCKET?.trim();
+  if (!bucket) throw new S3NotConfiguredError(["S3_BUCKET"]);
+  return bucket;
+}
+
+export const isS3Configured = () => missingS3Vars().length === 0;
 
 /**
  * Uploads a buffer to S3 under a fresh, unguessable key (UUID + the
@@ -61,9 +89,9 @@ export async function uploadBufferToS3(
 ): Promise<string> {
   const ext = path.extname(originalName);
   const key = `${uuid()}${ext}`;
-  await s3.send(
+  await getS3().send(
     new PutObjectCommand({
-      Bucket: BUCKET,
+      Bucket: getBucket(),
       Key: key,
       Body: buffer,
       ContentType: mimeType,
@@ -76,7 +104,7 @@ export async function uploadBufferToS3(
 
 export async function deleteFromS3(key: string): Promise<void> {
   try {
-    await s3.send(new DeleteObjectCommand({ Bucket: BUCKET, Key: key }));
+    await getS3().send(new DeleteObjectCommand({ Bucket: getBucket(), Key: key }));
   } catch (err) {
     console.error(`S3 delete failed for key ${key}:`, err);
   }
@@ -94,10 +122,10 @@ export async function copyObjectInS3(
   const ext = path.extname(sourceKey);
   const newKey = `${uuid()}${ext}`;
   try {
-    await s3.send(
+    await getS3().send(
       new CopyObjectCommand({
-        Bucket: BUCKET,
-        CopySource: `${BUCKET}/${sourceKey}`,
+        Bucket: getBucket(),
+        CopySource: `${getBucket()}/${sourceKey}`,
         Key: newKey,
       }),
     );
@@ -167,7 +195,7 @@ export async function getSignedFileUrl(
   const inline = disposition === "inline";
 
   const command = new GetObjectCommand({
-    Bucket: BUCKET,
+    Bucket: getBucket(),
     Key: fileKey,
     // ASCII fallback + RFC 5987 filename* so names with spaces/accents
     // download as "Q3 Report.pdf" rather than "Q3%20Report.pdf".
@@ -175,7 +203,7 @@ export async function getSignedFileUrl(
     ...(inline ? { ResponseContentType: INLINE_CONTENT_TYPES[ext] } : {}),
   });
 
-  return getSignedUrl(s3, command, {
+  return getSignedUrl(getS3(), command, {
     expiresIn: opts.expiresInSeconds ?? 1800,
   });
 }
@@ -187,7 +215,7 @@ export async function getSignedFileUrl(
  *  getSignedFileUrl — so the bytes go straight from S3 to the browser
  *  rather than through our own server). */
 export async function downloadFromS3(key: string): Promise<Buffer> {
-  const res = await s3.send(new GetObjectCommand({ Bucket: BUCKET, Key: key }));
+  const res = await getS3().send(new GetObjectCommand({ Bucket: getBucket(), Key: key }));
   const stream = res.Body as NodeJS.ReadableStream;
   const chunks: Buffer[] = [];
   for await (const chunk of stream) {
@@ -209,8 +237,8 @@ export async function createDirectUploadPost(
   maxBytes: number,
   expiresInSeconds = 600,
 ): Promise<{ url: string; fields: Record<string, string> }> {
-  return createPresignedPost(s3, {
-    Bucket: BUCKET,
+  return createPresignedPost(getS3(), {
+    Bucket: getBucket(),
     Key: key,
     Conditions: [
       ["content-length-range", 1, maxBytes],
@@ -226,8 +254,8 @@ export async function headObject(
   key: string,
 ): Promise<{ size: number; contentType?: string } | null> {
   try {
-    const res = await s3.send(
-      new HeadObjectCommand({ Bucket: BUCKET, Key: key }),
+    const res = await getS3().send(
+      new HeadObjectCommand({ Bucket: getBucket(), Key: key }),
     );
     return { size: res.ContentLength ?? 0, contentType: res.ContentType };
   } catch (err: any) {
@@ -249,8 +277,8 @@ export async function readObjectRange(
 ): Promise<Buffer> {
   const range =
     start < 0 ? `bytes=${start}` : `bytes=${start}-${end ?? start + 1023}`;
-  const res = await s3.send(
-    new GetObjectCommand({ Bucket: BUCKET, Key: key, Range: range }),
+  const res = await getS3().send(
+    new GetObjectCommand({ Bucket: getBucket(), Key: key, Range: range }),
   );
   const stream = res.Body as NodeJS.ReadableStream;
   const chunks: Buffer[] = [];

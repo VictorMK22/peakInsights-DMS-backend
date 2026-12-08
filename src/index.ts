@@ -1,3 +1,8 @@
+// Must be the FIRST import: loads .env before any other module evaluates.
+// (Imports run before the rest of this file, so a dotenv.config() call
+// further down came too late for modules that read env at import time —
+// e.g. the S3 client, ERR-1026/1027.)
+import "dotenv/config";
 import http from "http";
 import mongoose from "mongoose";
 import app from "./app";
