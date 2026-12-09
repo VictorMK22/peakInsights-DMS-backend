@@ -376,14 +376,15 @@ describe("monthly deadline monitoring & overdue alerts", () => {
     fakeNow("2026-11-16T07:00:00");
     const m1 = await tracking.runMaDeadlineMonitor();
     expect(m1.alertsActive).toBe(1);
-    expect(sendOverdue).toHaveBeenCalledTimes(2); // BOTH accountants
-    expect(sendOverdue.mock.calls.map((c) => c[0]).sort()).toEqual(["pat@peak-insights.com", "sam@peak-insights.com"]);
+    // Email goes to the PRIMARY accountant only; BOTH get the hub notification.
+    expect(sendOverdue).toHaveBeenCalledTimes(1);
+    expect(sendOverdue.mock.calls.map((c) => c[0])).toEqual(["pat@peak-insights.com"]);
     expect(await Notification.countDocuments({ type: "ma_overdue" })).toBe(2);
 
     // Same day again → no duplicates.
     await tracking.runMaDeadlineMonitor();
     await tracking.runMaDeadlineMonitor();
-    expect(sendOverdue).toHaveBeenCalledTimes(2);
+    expect(sendOverdue).toHaveBeenCalledTimes(1);
     expect(await Notification.countDocuments({ type: "ma_overdue" })).toBe(2);
 
     // Visible on the hub, with details.
@@ -434,11 +435,24 @@ describe("monthly deadline monitoring & overdue alerts", () => {
     await tracking.runMaDeadlineMonitor();
     fakeNow("2026-11-17T07:00:00");
     await tracking.runMaDeadlineMonitor();
-    expect(sendOverdue).toHaveBeenCalledTimes(2);
+    expect(sendOverdue).toHaveBeenCalledTimes(1);
     fakeNow("2026-11-19T07:00:00");
     await tracking.runMaDeadlineMonitor();
-    expect(sendOverdue).toHaveBeenCalledTimes(4);
-    expect(sendOverdue.mock.calls[2][1].reminder).toBe(true);
+    expect(sendOverdue).toHaveBeenCalledTimes(2);
+    expect(sendOverdue.mock.calls[1][1].reminder).toBe(true);
+  });
+
+  it("MA_OVERDUE_EMAILS=off: no overdue emails, hub notifications still go out", async () => {
+    process.env.MA_OVERDUE_EMAILS = "off";
+    try {
+      fakeNow("2026-11-16T07:00:00");
+      const m = await tracking.runMaDeadlineMonitor();
+      expect(m.alertsActive).toBe(1);
+      expect(sendOverdue).not.toHaveBeenCalled();
+      expect(await Notification.countDocuments({ type: "ma_overdue" })).toBe(2);
+    } finally {
+      delete process.env.MA_OVERDUE_EMAILS;
+    }
   });
 
   it("skips exempt clients and clients that start later", async () => {

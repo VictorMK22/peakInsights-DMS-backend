@@ -39,6 +39,17 @@ const FRONTEND = process.env.FRONTEND_URL ?? "http://localhost:5173";
 /** Re-nudge the accountants every N days while an alert stays on. */
 const REMINDER_EVERY_DAYS = Number(process.env.MA_OVERDUE_REMINDER_DAYS) || 3;
 
+/**
+ * Who gets an overdue EMAIL (the hub notification always goes to everyone
+ * serving the client):
+ *   "primary" (default) – only the client's primary accountant
+ *   "off"               – no overdue emails at all; hub notifications only
+ */
+const overdueEmailMode = (): "primary" | "off" =>
+  String(process.env.MA_OVERDUE_EMAILS ?? "primary").toLowerCase() === "off"
+    ? "off"
+    : "primary";
+
 const POST_APPROVAL = ["approved", "sending", "sent", "delivery_failed"];
 
 type Id = Types.ObjectId | string;
@@ -450,9 +461,10 @@ export interface MonitorSummary {
  *   1. makes sure every client that owes MAs has a row for the reporting month,
  *   2. re-syncs every period that has not been sent (so late months keep being
  *      tracked until they are really delivered),
- *   3. notifies BOTH accountants about each active alert — once on the first
- *      overdue day, then a reminder every MA_OVERDUE_REMINDER_DAYS days — and
- *      never twice for the same day, even across concurrent runs.
+ *   3. notifies the client's accountants on the hub about each active alert
+ *      (and emails the PRIMARY accountant only) — once on the first overdue
+ *      day, then a reminder every MA_OVERDUE_REMINDER_DAYS days — and never
+ *      twice for the same day, even across concurrent runs.
  * One bad client never stops the rest; errors are collected and returned.
  */
 export async function runMaDeadlineMonitor(
@@ -574,9 +586,17 @@ async function notifyOverdue(
     audience: "accountant",
   });
 
-  const users = await User.find({ _id: { $in: recipientIds }, isActive: true })
-    .select("name email")
-    .lean();
+  // Emails go to the primary accountant only (secondaries still get the hub
+  // notification above). MA_OVERDUE_EMAILS=off turns overdue emails off.
+  const emailIds =
+    overdueEmailMode() === "primary" && p.primaryAccountantId
+      ? [p.primaryAccountantId]
+      : [];
+  const users = emailIds.length
+    ? await User.find({ _id: { $in: emailIds }, isActive: true })
+        .select("name email")
+        .lean()
+    : [];
   await Promise.all(
     users.map((u) =>
       sendMaOverdueEmail(u.email, {
