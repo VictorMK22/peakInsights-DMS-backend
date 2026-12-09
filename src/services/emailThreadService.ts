@@ -58,14 +58,21 @@ export async function resolveReplyRecipients(
     .select("_id senderId receiverId")
     .lean();
 
-  // A thread that began with an email from outside the hub: the reply always
-  // goes back to that outside person, and everyone else on the thread is Cc'd.
-  if (root.externalSender?.email) {
+  // A thread with an outside person — either it began with mail FROM them, or
+  // a hub user started it by emailing THEM (a new email / a forward to an
+  // address outside the hub). A reply always goes to that outside person, and
+  // everyone else on the thread is Cc'd.
+  const outsider = root.externalSender?.email
+    ? root.externalSender
+    : root.externalRecipient?.email
+      ? root.externalRecipient
+      : null;
+  if (outsider) {
     return {
       toId: null,
       toExternal: {
-        email: root.externalSender.email,
-        name: root.externalSender.name || undefined,
+        email: outsider.email,
+        name: outsider.name || undefined,
       },
       ccIds: participantIdsOf(root).filter((id) => id !== String(replierId)),
       replyToEmailId: String(last?._id ?? root._id),

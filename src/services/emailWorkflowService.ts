@@ -21,6 +21,8 @@ export async function sendTrackedEmail({
   receiverName,
   receiverExternal,
   ccUsers,
+  ccExternalEmails,
+  forwardedFromId,
   senderName,
   senderEmail,
   subject,
@@ -35,6 +37,11 @@ export async function sendTrackedEmail({
 }: any) {
   const now = new Date();
   const cc: { _id: string; email: string }[] = ccUsers ?? [];
+  // Outside-the-hub Cc addresses (typed, not hub users) ride along on the same
+  // delivery; they are stored apart so the UI/limits can tell them from staff.
+  const ccExternal: string[] = ccExternalEmails ?? [];
+  const allCcEmails = [...cc.map((c) => c.email), ...ccExternal];
+  const isOutbound = !!receiverExternal || ccExternal.length > 0;
 
   // For a reply, pull the immediate parent so we can (a) build the
   // real RFC 2822 threading headers (In-Reply-To / References) and
@@ -85,7 +92,9 @@ export async function sendTrackedEmail({
       : undefined,
     toEmail: receiverEmail,
     ccIds: cc.length ? cc.map((c) => c._id) : undefined,
-    ccEmails: cc.length ? cc.map((c) => c.email) : undefined,
+    ccEmails: allCcEmails.length ? allCcEmails : undefined,
+    externalCcEmails: ccExternal.length ? ccExternal : undefined,
+    forwardedFromId: forwardedFromId || undefined,
     subject,
     body,
     bodyPreview: body.slice(0, 200),
@@ -122,7 +131,7 @@ export async function sendTrackedEmail({
   try {
     const result = await sendDirectUserEmail({
       toEmail: receiverEmail,
-      ccEmails: cc.map((c) => c.email),
+      ccEmails: allCcEmails,
       toName: receiverName,
       fromName: senderName,
       fromEmail: senderEmail,
@@ -149,7 +158,12 @@ export async function sendTrackedEmail({
       action: "email_sent",
       targetUserId: receiverId || undefined,
       supervisorIdAtTime: supervisorId,
-      details: { toEmail: receiverEmail, subject },
+      details: {
+        toEmail: receiverEmail,
+        subject,
+        ...(isOutbound ? { external: true, ccExternal } : {}),
+        ...(forwardedFromId ? { forwardedFrom: String(forwardedFromId) } : {}),
+      },
       ipAddress,
       userAgent,
     });
@@ -171,7 +185,12 @@ export async function sendTrackedEmail({
       action: "email_failed",
       targetUserId: receiverId || undefined,
       supervisorIdAtTime: supervisorId,
-      details: { toEmail: receiverEmail, subject, error: log.error },
+      details: {
+        toEmail: receiverEmail,
+        subject,
+        error: log.error,
+        ...(isOutbound ? { external: true } : {}),
+      },
       ipAddress,
       userAgent,
     });

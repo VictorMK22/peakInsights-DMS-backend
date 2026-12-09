@@ -22,6 +22,14 @@ import {
   MAX_DIRECT_TOTAL_BYTES,
 } from "../services/emailAttachmentService";
 import { canSendTo } from "./messageController";
+import {
+  FORWARD_NOTE_MAX,
+  buildForwardedBody,
+  checkExternalRateLimit,
+  parseExternalAddress,
+  parseExternalEmailList,
+  validateExternalRecipients,
+} from "../utils/externalRecipients";
 import { User } from "../models/User";
 import { EmailLog } from "../models/EmailLog";
 import { sendDirectUserEmail } from "../services/emailService";
@@ -212,6 +220,10 @@ export const sendEmailDirect = async (
       ccIds: bodyCcIdsRaw,
     } = req.body;
     const bodyCcIds = parseIdList(bodyCcIdsRaw);
+    // People outside the hub: one typed To address instead of a hub person,
+    // and/or typed Cc addresses (new emails only — see below).
+    const bodyToExternal = parseExternalAddress(req.body?.toExternal);
+    const bodyCcExternal = parseExternalEmailList(req.body?.ccExternal);
 
     if (!body?.trim()) {
       return bail(400, "body is required");
@@ -223,7 +235,7 @@ export const sendEmailDirect = async (
     // third party and bypass canSendTo entirely. Same rule sendMessage
     // already follows for Messages.
     let receiverId = bodyReceiverId;
-    // Set when the reply goes to someone outside the hub (the sender of an
+    // Set when the email goes to someone outside the hub (the sender of an
     // email that arrived from outside) instead of to a hub user.
     let receiverExternal: { email: string; name?: string } | undefined;
 
@@ -236,11 +248,17 @@ export const sendEmailDirect = async (
     let inheritedCcIds: string[] = [];
 
     if (parentId) {
+      if (bodyToExternal || bodyCcExternal.length) {
+        return bail(
+          400,
+          "A reply goes to the people already on the conversation. Start a new email (or forward) to include someone outside the hub",
+        );
+      }
       if (!mongoose.Types.ObjectId.isValid(String(parentId))) {
         return bail(404, "Parent email not found");
       }
       const threadFields =
-        "senderId externalSender receiverId ccIds threadParticipantIds parentId";
+        "senderId externalSender receiverId externalRecipient ccIds threadParticipantIds parentId";
       const parent = await EmailLog.findById(parentId).select(threadFields);
       if (!parent) {
         return bail(404, "Parent email not found");
@@ -264,6 +282,17 @@ export const sendEmailDirect = async (
       inheritedCcIds = resolved.ccIds;
       threadRootId = String(root._id);
       replyToEmailId = resolved.replyToEmailId;
+    } else if (bodyToExternal) {
+      // Outside the hub: no canSendTo (they aren't a user) — the address is
+      // validated below instead (format, not a staff address, limits).
+      if (receiverId) {
+        return bail(
+          400,
+          "Choose either a person in the hub or an outside address, not both",
+        );
+      }
+      receiverId = undefined;
+      receiverExternal = bodyToExternal;
     } else {
       if (!receiverId) {
         return bail(400, "receiverId and body required");
@@ -291,6 +320,20 @@ export const sendEmailDirect = async (
 
     if (!receiver?.email) {
       return bail(404, "Recipient not found");
+    }
+
+    // Anyone outside the hub (typed To and/or Cc): validate the addresses and
+    // apply the hourly cap. Replies to an existing outside thread use the
+    // address stored on that thread, so only the cap applies to them.
+    if (receiverExternal || bodyCcExternal.length) {
+      const problem = await validateExternalRecipients({
+        to: parentId ? null : receiverExternal,
+        cc: bodyCcExternal,
+        senderEmail: sender?.email,
+      });
+      if (problem) return bail(400, problem);
+      const limited = await checkExternalRateLimit(senderId);
+      if (limited) return bail(429, limited);
     }
 
     // ── CC ────────────────────────────────────────────────────────
@@ -357,6 +400,7 @@ export const sendEmailDirect = async (
         receiverName: receiver.name,
         receiverExternal,
         ccUsers,
+        ccExternalEmails: bodyCcExternal,
         senderName: sender?.name,
         senderEmail: sender?.email,
         subject: subject?.trim() || "(No subject)",
@@ -389,6 +433,257 @@ export const sendEmailDirect = async (
         ? parentId
           ? `Reply sent to ${receiver.name}`
           : `Email sent to ${receiver.name}`
+        : `Saved, but delivery failed: ${failureReason}. Use Retry in Sent.`,
+    });
+  } catch (err) {
+    next(err);
+    return;
+  }
+};
+
+// =====================================================
+// ↪️ FORWARD EMAIL
+// Forwards one email (any message in a thread you are part of) to a person
+// in the hub or to an address outside it, as a NEW conversation. The forwarded
+// text and its From/Date/Subject header are built here from the stored email —
+// never from the request — and the original attachments go along unless the
+// sender switches them off.
+//
+// Hub recipients pass the same canSendTo rule as any new email, so forwarding
+// can't be used to reach someone the sender couldn't email directly.
+// =====================================================
+
+/** Attachments worth re-sending: not the inline images embedded in the HTML body. */
+const forwardableAttachments = (email: any) => {
+  const body = String(email.body ?? "").toLowerCase();
+  return (email.attachments ?? [])
+    .filter((a: any) => {
+      if (!a.contentId) return true;
+      const cid = String(a.contentId).replace(/^<|>$/g, "").toLowerCase();
+      return !body.includes(`cid:${cid}`);
+    })
+    .map((a: any) => ({
+      fileKey: a.fileKey,
+      filename: a.filename,
+      mimeType: a.mimeType,
+      size: a.size,
+    }));
+};
+
+export const forwardEmail = async (
+  req: AuthRequest,
+  res: Response,
+  next: NextFunction,
+) => {
+  try {
+    const senderId = req.user!.userId;
+    const senderRole = req.user!.role;
+
+    const uploadRefs = parseUploadRefs(req.body?.uploads);
+    const bail = async (status: number, message: string) => {
+      await discardDirectUploads(senderId, uploadRefs);
+      return res.status(status).json({ success: false, message });
+    };
+
+    const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(String(id))) {
+      return bail(404, "Email not found");
+    }
+    const original = await EmailLog.findById(id)
+      .populate("senderId", "name email")
+      .populate("receiverId", "name email");
+    if (!original) return bail(404, "Email not found");
+
+    // Only people who are part of the conversation can forward from it.
+    const threadFields =
+      "senderId externalSender receiverId externalRecipient ccIds threadParticipantIds parentId";
+    const root = original.parentId
+      ? await EmailLog.findById(original.parentId).select(threadFields)
+      : original;
+    if (!root || !isThreadParticipant(root, senderId)) {
+      return bail(403, "Not part of this conversation");
+    }
+
+    // ── who it goes to ───────────────────────────────────────────
+    const toExternal = parseExternalAddress(req.body?.toExternal);
+    const ccExternal = parseExternalEmailList(req.body?.ccExternal);
+    const receiverId: string = req.body?.receiverId
+      ? String(req.body.receiverId)
+      : "";
+    if (!receiverId && !toExternal) {
+      return bail(400, "Choose who to forward this to");
+    }
+    if (receiverId && toExternal) {
+      return bail(
+        400,
+        "Choose either a person in the hub or an outside address, not both",
+      );
+    }
+    if (receiverId) {
+      if (!mongoose.Types.ObjectId.isValid(receiverId)) {
+        return bail(404, "Recipient not found");
+      }
+      const { allowed, message } = await canEmail(
+        senderId,
+        senderRole,
+        receiverId,
+      );
+      if (!allowed) return bail(403, message ?? "Not allowed");
+    }
+
+    const note = String(req.body?.body ?? "");
+    if (note.length > FORWARD_NOTE_MAX) {
+      return bail(
+        400,
+        `Your note can be at most ${FORWARD_NOTE_MAX} characters`,
+      );
+    }
+
+    const [sender, receiverUser] = await Promise.all([
+      User.findById(senderId).select("name email supervisorId").lean(),
+      receiverId
+        ? User.findOne({ _id: receiverId, isActive: true })
+            .select("name email")
+            .lean()
+        : null,
+    ]);
+    const receiver = toExternal
+      ? { email: toExternal.email, name: toExternal.name || toExternal.email }
+      : receiverUser;
+    if (!receiver?.email) return bail(404, "Recipient not found");
+
+    if (toExternal || ccExternal.length) {
+      const problem = await validateExternalRecipients({
+        to: toExternal,
+        cc: ccExternal,
+        senderEmail: sender?.email,
+      });
+      if (problem) return bail(400, problem);
+      const limited = await checkExternalRateLimit(senderId);
+      if (limited) return bail(429, limited);
+    }
+
+    // ── Cc (hub people go through the same canSendTo gate) ───────
+    const ccFiltered = [...new Set(parseIdList(req.body?.ccIds).map(String))].filter(
+      (cid) =>
+        mongoose.Types.ObjectId.isValid(cid) &&
+        cid !== senderId &&
+        cid !== receiverId,
+    );
+    if (ccFiltered.length > 10) {
+      return bail(400, "You can add at most 10 people to the Cc at once");
+    }
+    for (const ccId of ccFiltered) {
+      const { allowed, message } = await canEmail(senderId, senderRole, ccId);
+      if (!allowed) return bail(403, `Cannot CC this person: ${message}`);
+    }
+    const ccUsers = ccFiltered.length
+      ? (
+          await User.find({ _id: { $in: ccFiltered } })
+            .select("name email isActive")
+            .lean()
+        )
+          .filter((u) => !!u.email && (u as any).isActive !== false)
+          .map((u) => ({ _id: String(u._id), email: u.email as string }))
+      : [];
+
+    // ── the forwarded text ───────────────────────────────────────
+    const o: any = original;
+    const origSubject: string = o.subject || "(No subject)";
+    const subject = (
+      String(req.body?.subject ?? "").trim() ||
+      (/^fwd?:/i.test(origSubject) ? origSubject : `Fwd: ${origSubject}`)
+    ).slice(0, 150);
+    const toLine: string = o.toAddresses?.length
+      ? o.toAddresses.join(", ")
+      : o.receiverId?.email
+        ? `${o.receiverId.name} <${o.receiverId.email}>`
+        : (o.externalRecipient?.email ?? o.toEmail);
+    const forwardedBody = buildForwardedBody(note, {
+      fromName:
+        o.senderId?.name ??
+        o.externalSender?.name ??
+        o.externalSender?.email ??
+        "Unknown sender",
+      fromEmail: o.senderId?.email ?? o.externalSender?.email,
+      toLine,
+      date: o.sentAt ?? o.createdAt,
+      subject: origSubject,
+      body: o.body ?? "",
+    });
+
+    // ── attachments: the original's (optional) + anything newly added ──
+    // The forwarded copy points at the same stored files — nothing deletes
+    // an email's files, so no second copy in S3 is needed.
+    const includeOriginal =
+      String(req.body?.includeAttachments ?? "true").toLowerCase() !== "false";
+    const originalAtts = includeOriginal ? forwardableAttachments(o) : [];
+    const originalBytes = originalAtts.reduce(
+      (sum: number, a: any) => sum + (a.size ?? 0),
+      0,
+    );
+    if (originalBytes > MAX_DIRECT_TOTAL_BYTES) {
+      return bail(
+        400,
+        `The attachments are larger than the ${Math.round(MAX_DIRECT_TOTAL_BYTES / 1024 / 1024)} MB limit. Turn them off to forward the text only`,
+      );
+    }
+    let originalMail: Awaited<ReturnType<typeof loadMailAttachments>> = [];
+    if (originalAtts.length) {
+      try {
+        originalMail = await loadMailAttachments(originalAtts);
+      } catch (err) {
+        console.error("Forward: could not load original attachments", err);
+        return bail(502, "Couldn't load the original attachments. Try again");
+      }
+    }
+    const added = await collectAttachments(req);
+    const attachments = [...originalAtts, ...(added.attachments ?? [])];
+    const mailAttachments = [
+      ...originalMail,
+      ...(added.mailAttachments ?? []),
+    ];
+
+    let delivered = true;
+    let failureReason: string | undefined;
+    try {
+      await sendTrackedEmail({
+        senderId,
+        receiverId: receiverId || undefined,
+        receiverEmail: receiver.email,
+        receiverName: receiver.name,
+        receiverExternal: toExternal ?? undefined,
+        ccUsers,
+        ccExternalEmails: ccExternal,
+        forwardedFromId: String(original._id),
+        senderName: sender?.name,
+        senderEmail: sender?.email,
+        subject,
+        body: forwardedBody,
+        ipAddress: req.ip,
+        userAgent: req.headers["user-agent"],
+        supervisorId: sender?.supervisorId,
+        attachments: attachments.length ? attachments : undefined,
+        mailAttachments: mailAttachments.length ? mailAttachments : undefined,
+      });
+    } catch (err: any) {
+      delivered = false;
+      failureReason = err?.message || "Unknown email error";
+      console.error("Forward failed:", err);
+      reportDeliveryFailure({
+        channel: "email",
+        route: "POST /emails/:id/forward",
+        error: err,
+        requestId: res.locals["requestId"],
+        user: { id: req.user!.userId, role: req.user!.role },
+      });
+    }
+
+    return res.json({
+      success: true,
+      data: { status: delivered ? "sent" : "failed", error: failureReason },
+      message: delivered
+        ? `Forwarded to ${receiver.name}`
         : `Saved, but delivery failed: ${failureReason}. Use Retry in Sent.`,
     });
   } catch (err) {
@@ -975,7 +1270,10 @@ export const retryEmail = async (
       result = await sendDirectUserEmail({
         toEmail: email.toEmail,
         ccEmails: email.ccEmails ?? undefined,
-        toName: (email.receiverId as any).name,
+        toName:
+          (email.receiverId as any)?.name ??
+          email.externalRecipient?.name ??
+          email.externalRecipient?.email,
         fromName: (email.senderId as any)?.name ?? "PeakInsights",
         fromEmail: (email.senderId as any)?.email,
         subject: email.subject,

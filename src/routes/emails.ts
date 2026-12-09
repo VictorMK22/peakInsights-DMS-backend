@@ -6,6 +6,7 @@ import {
   getEmailThread,
   retryEmail,
   sendEmailDirect,
+  forwardEmail,
   markEmailRead,
   getUnreadEmailCount,
   syncEmailsNow,
@@ -50,5 +51,6 @@ router.get("/unread-count", getUnreadEmailCount);
 router.get("/thread/:id", getEmailThread);
 router.patch("/:id/read", markEmailRead);
 router.post("/:id/retry", retryEmail);
+router.post("/:id/forward", emailUpload, forwardEmail);
 
 export default router;

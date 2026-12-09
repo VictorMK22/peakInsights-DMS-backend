@@ -45,6 +45,11 @@ export interface IEmailLog extends Document {
   // original sender/receiver pair.
   ccIds?: mongoose.Types.ObjectId[];
   ccEmails?: string[];
+  // Outside-the-hub people on the Cc (typed addresses, not hub users). Also
+  // included in `ccEmails`, which is the full delivery list used for retries.
+  externalCcEmails?: string[];
+  // Set when this email was created by forwarding another one.
+  forwardedFromId?: mongoose.Types.ObjectId;
 
   // Which CC'd users have opened this email. CC'd people are not the
   // `receiverId`, so `isRead` can't track them — this does. Never sent to
@@ -195,6 +200,17 @@ const EmailLogSchema = new Schema<IEmailLog>(
 
     ccEmails: {
       type: [String],
+      default: undefined,
+    },
+
+    externalCcEmails: {
+      type: [String],
+      default: undefined,
+    },
+
+    forwardedFromId: {
+      type: Schema.Types.ObjectId,
+      ref: "EmailLog",
       default: undefined,
     },
 
