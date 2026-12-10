@@ -18,6 +18,7 @@
  *   - New message notification
  */
 
+import { emailBodyToText } from "../utils/externalRecipients";
 import crypto from "crypto";
 import { Resend } from "resend";
 import { formatEatDateTime, formatEatWindow } from "../utils/eatTime";
@@ -675,7 +676,7 @@ export async function sendDirectUserEmail(
     ? `
       <div style="margin-top:24px;padding-left:16px;border-left:3px solid #cbd5e1;color:#64748b;">
         <p style="margin:0 0 8px;font-size:13px;">On ${escapeHtml(quoted.date)}, ${escapeHtml(quoted.fromName)} wrote:</p>
-        <p style="margin:0;font-size:14px;line-height:1.7;">${escapeHtml(quoted.body.slice(0, 3000)).replace(/\n/g, "<br/>")}</p>
+        <p style="margin:0;font-size:14px;line-height:1.7;">${escapeHtml(emailBodyToText(quoted.body).replace(/\n\s*\n\s*/g, "\n\n").slice(0, 3000)).replace(/\n/g, "<br/>")}</p>
       </div>`
     : "";
 

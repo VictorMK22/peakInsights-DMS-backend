@@ -17,6 +17,7 @@ import { User } from "../models/User";
 import { EmailLog } from "../models/EmailLog";
 import { uploadBufferToS3, isS3Configured } from "./s3Storage";
 import { getCompanyGroupAddress } from "./emailService";
+import { findHubOriginal, isHubAddress } from "./hubMailService";
 import {
   refreshZohoAccessToken,
   listFolders,
@@ -1028,6 +1029,20 @@ async function syncExternalInboundMessage(
   if (announcement) {
     await recordMailboxOwner(announcement, integration.userId, readInZoho);
     return false;
+  }
+
+  // The delivered copy of an email or reply sent from the hub: already stored.
+  if (isHubAddress(senderEmail)) {
+    const original = await findHubOriginal({
+      ownerId: integration.userId,
+      subject: msg.subject,
+      whenMs: sentMs,
+      senderName: msg.senderName,
+    });
+    if (original) {
+      await recordMailboxOwner(original, integration.userId, readInZoho);
+      return false;
+    }
   }
 
   let body = "";

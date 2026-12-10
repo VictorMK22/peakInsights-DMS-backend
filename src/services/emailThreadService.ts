@@ -1,5 +1,6 @@
 import mongoose from "mongoose";
 import { EmailLog } from "../models/EmailLog";
+import { findHubAuthorId, isHubAddress } from "./hubMailService";
 
 /**
  * Email threads: who is in a conversation, and who a reply goes to.
@@ -62,7 +63,12 @@ export async function resolveReplyRecipients(
   // a hub user started it by emailing THEM (a new email / a forward to an
   // address outside the hub). A reply always goes to that outside person, and
   // everyone else on the thread is Cc'd.
-  const outsider = root.externalSender?.email
+  // A synced copy of the hub's own mail: reply to the colleague who wrote it,
+  // never to the shared address.
+  const fromHub = isHubAddress(root.externalSender?.email);
+  const authorId = fromHub ? await findHubAuthorId(root._id) : null;
+
+  const outsider = root.externalSender?.email && !fromHub
     ? root.externalSender
     : root.externalRecipient?.email
       ? root.externalRecipient
@@ -79,12 +85,24 @@ export async function resolveReplyRecipients(
     };
   }
 
-  const lastSender = idOf(last?.senderId ?? root.senderId);
-  const lastReceiver = idOf(last?.receiverId ?? root.receiverId);
+  const lastSender = idOf(last?.senderId ?? root.senderId ?? authorId);
+  const lastReceiver = idOf(
+    last?.receiverId ?? (fromHub ? authorId : root.receiverId),
+  );
 
   // Reply to whoever wrote the last email; if that was me, keep talking to
   // the person I last wrote to.
-  const toId = lastSender !== String(replierId) ? lastSender : lastReceiver;
+  let picked = lastSender !== String(replierId) ? lastSender : lastReceiver;
+  // An old reply that went to the shared address has no hub recipient, so the
+  // fallback above can land on the replier. Use the other person on the root.
+  if (picked === String(replierId) && root.senderId) {
+    const other = [root.senderId, root.receiverId]
+      .filter(Boolean)
+      .map(idOf)
+      .find((id) => id !== String(replierId));
+    picked = other ?? picked;
+  }
+  const toId = mongoose.Types.ObjectId.isValid(picked) ? picked : null;
 
   const ccIds = participantIdsOf(root).filter(
     (id) => id !== String(replierId) && id !== toId,

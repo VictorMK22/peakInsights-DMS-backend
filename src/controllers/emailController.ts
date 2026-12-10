@@ -282,6 +282,12 @@ export const sendEmailDirect = async (
       inheritedCcIds = resolved.ccIds;
       threadRootId = String(root._id);
       replyToEmailId = resolved.replyToEmailId;
+      if (!receiverId && !receiverExternal) {
+        return bail(
+          400,
+          "This message has nobody to reply to. Start a new email to the person instead",
+        );
+      }
     } else if (bodyToExternal) {
       // Outside the hub: no canSendTo (they aren't a user) — the address is
       // validated below instead (format, not a staff address, limits).
