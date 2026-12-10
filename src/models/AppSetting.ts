@@ -6,6 +6,7 @@ import mongoose, { Document, Schema } from "mongoose";
  *
  * Keys in use:
  *   "documentDeletion" -> { userDeleteEnabled: boolean }
+ *       (one switch: user deletion of documents AND of MAs submitted for review)
  */
 export interface IAppSetting extends Document {
   key: string;

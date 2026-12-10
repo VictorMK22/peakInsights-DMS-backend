@@ -36,6 +36,10 @@ import {
   looksLikePdf,
 } from "./reportAttachmentService";
 import { downloadFromS3, deleteFromS3 } from "./s3Storage";
+import {
+  canDeleteSubmittedReports,
+  SUBMITTED_REPORT_DELETE_OFF_MESSAGE,
+} from "../utils/documentDeletionPolicy";
 import { sendClientReportEmail, CeoSenderNotConfiguredError } from "./emailService";
 import { getLocalFileUrl } from "../middleware/upload";
 import {
@@ -492,6 +496,13 @@ export async function deleteReport(
     );
 
   const submitted = wasEverSubmitted(s);
+
+  // Deleting a report that was already submitted for review is governed by the
+  // company-wide deletion switch (CEO / Tech supervisor flip it). A
+  // never-submitted draft is the accountant's own workspace and is exempt.
+  if (submitted && !(await canDeleteSubmittedReports(actor.userId, actor.role)))
+    throw new WorkflowError(403, SUBMITTED_REPORT_DELETE_OFF_MESSAGE, "DELETE_DISABLED");
+
   const reason = (input.reason ?? "").trim().slice(0, 500);
   if (submitted && reason.length < MIN_DELETE_REASON)
     throw new WorkflowError(
@@ -1498,6 +1509,10 @@ export async function getReportDetail(actor: Actor, id: string) {
   // supervisor role AND not being on this report's team.
   const isPreparer = isAssignedAccountant(s, actor.userId);
   const iSubmitted = submittersOf(s).includes(actor.userId);
+  // Submitted reports can only be deleted while the company-wide switch allows it.
+  const mayDeleteSubmitted = wasEverSubmitted(s)
+    ? await canDeleteSubmittedReports(actor.userId, actor.role)
+    : true;
   const isReviewerView = actor.role !== "accountant" && !iSubmitted;
   const editable = ["draft", "returned"].includes(s.status);
   const blockedReason =
@@ -1608,6 +1623,7 @@ export async function getReportDetail(actor: Actor, id: string) {
       // has started (the server re-checks, with the reviewer rules, on delete).
       delete:
         !wasEverDelivered(s) &&
+        mayDeleteSubmitted &&
         ((isPreparer && PREPARER_DELETABLE.includes(s.status)) ||
           (!isPreparer &&
             isReviewerView &&

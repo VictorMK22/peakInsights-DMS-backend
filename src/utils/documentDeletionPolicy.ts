@@ -16,6 +16,10 @@ import { isTechDepartmentName } from "../middleware/auth";
  *   tech, other         belong to a client they are directly assigned to.
  *   supervisors)
  *
+ * The same switch also governs MAs / reports that have been SUBMITTED FOR
+ * REVIEW (see canDeleteSubmittedReports below). A never-submitted draft is
+ * the accountant's private workspace and is not affected by it.
+ *
  * The switch is flipped by the CEO or a Tech supervisor
  * (PUT /api/settings/document-deletion). It defaults to OFF.
  */
@@ -24,6 +28,9 @@ const SETTING_KEY = "documentDeletion";
 
 export const USER_DELETE_OFF_MESSAGE =
   "Document deletion is currently turned off for your role. Ask the CEO or the Tech supervisor to enable it.";
+
+export const SUBMITTED_REPORT_DELETE_OFF_MESSAGE =
+  "Deleting reports that have been submitted for review is currently turned off. Ask the CEO or the Tech supervisor to enable it.";
 
 export interface DocumentDeletionSetting {
   userDeleteEnabled: boolean;
@@ -74,6 +81,25 @@ export const canToggleDeletion = async (
   role: string,
 ): Promise<boolean> =>
   role === "ceo" || (await isTechSupervisorUser(userId, role));
+
+/**
+ * May this person delete an MA / report that has been submitted for review?
+ *
+ * The role and ownership rules (who is the client's accountant, who is the
+ * reviewing supervisor, which statuses are deletable) stay in
+ * reportWorkflowService; this answers only the company-wide switch:
+ *
+ *   CEO / Tech supervisor   Always (the switch never applies to them).
+ *   Everyone else           Only while the switch is ON.
+ */
+export const canDeleteSubmittedReports = async (
+  userId: string,
+  role: string,
+): Promise<boolean> => {
+  if (role === "ceo") return true;
+  if (await isTechSupervisorUser(userId, role)) return true;
+  return (await getDocumentDeletionSetting()).userDeleteEnabled;
+};
 
 type DocLike = {
   ownerId: mongoose.Types.ObjectId | string | { _id: unknown };

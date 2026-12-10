@@ -57,13 +57,18 @@ export const setDocumentDeletion = async (req: AuthRequest, res: Response) => {
     await createAuditLog({
       actorId: userId,
       action: "edited",
-      details: { setting: "documentDeletion", userDeleteEnabled: enabled },
+      details: {
+        setting: "documentDeletion",
+        userDeleteEnabled: enabled,
+        // The one switch covers documents and MAs submitted for review.
+        covers: ["documents", "submittedReports"],
+      },
     });
     res.json({
       success: true,
       message: enabled
-        ? "Users can now delete their documents"
-        : "Document deletion is now off for users",
+        ? "Users can now delete documents and submitted MAs"
+        : "Deleting documents and submitted MAs is now off for users",
       data: {
         userDeleteEnabled: setting.userDeleteEnabled,
         canToggle: true,
