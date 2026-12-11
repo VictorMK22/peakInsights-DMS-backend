@@ -2227,6 +2227,17 @@ export const sendClientEmail = async (req: AuthRequest, res: Response) => {
       : [(addresses.find((a) => a.primary) ?? addresses[0]).email];
     const toLine = recipients.join(", ");
 
+    // Cc'd client addresses: same rule as To, and never listed twice.
+    const requestedClientCc = [
+      ...new Set(parseIdList(req.body?.ccEmails).map((e) => e.trim().toLowerCase())),
+    ].filter(Boolean);
+    if (requestedClientCc.some((e) => !known.has(e)))
+      return res.status(400).json({
+        success: false,
+        message: "One or more Cc addresses are not email addresses of this client",
+      });
+    const clientCc = requestedClientCc.filter((e) => !recipients.includes(e));
+
     const { subject, body } = req.body as { subject: string; body: string };
     if (!subject?.trim())
       return res
@@ -2268,11 +2279,16 @@ export const sendClientEmail = async (req: AuthRequest, res: Response) => {
         message:
           "One or more people you tried to Cc are no longer active or have no email address",
       });
-    const cc: IClientEmailCc[] = ccUsers.map((u) => ({
-      userId: u._id as mongoose.Types.ObjectId,
-      name: u.name,
-      email: String(u.email).toLowerCase(),
-    }));
+    const cc: IClientEmailCc[] = [
+      ...clientCc.map((email) => ({ name: email, email })),
+      ...ccUsers
+        .map((u) => ({
+          userId: u._id as mongoose.Types.ObjectId,
+          name: u.name,
+          email: String(u.email).toLowerCase(),
+        }))
+        .filter((u) => !recipients.includes(u.email) && !clientCc.includes(u.email)),
+    ];
 
     const uploadedFiles =
       (req.files as Express.Multer.File[] | undefined) ?? [];
@@ -2337,7 +2353,7 @@ export const sendClientEmail = async (req: AuthRequest, res: Response) => {
       category: "email",
       action: record.status === "failed" ? "email_failed" : "email_sent",
       summary: `${record.status === "failed" ? "Failed to send" : "Sent"} email "${record.subject}" to ${toLine}`,
-      details: { subject: record.subject, to: recipients, attachments: attachments.length },
+      details: { subject: record.subject, to: recipients, cc: cc.map((c) => c.email), attachments: attachments.length },
     });
     const populated = await record.populate(
       "authorId",

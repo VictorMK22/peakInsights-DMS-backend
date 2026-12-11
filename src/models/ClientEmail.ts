@@ -19,7 +19,7 @@ export interface IClientEmailAttachment {
 // A company team member copied on an email. Stored as a snapshot (not just an
 // id) so the "Cc:" line still reads correctly after that person leaves.
 export interface IClientEmailCc {
-  userId: mongoose.Types.ObjectId;
+  userId?: mongoose.Types.ObjectId; // absent for a client's own address
   name: string;
   email: string;
 }
@@ -71,7 +71,7 @@ const ClientEmailAttachmentSchema = new Schema<IClientEmailAttachment>(
 
 const ClientEmailCcSchema = new Schema<IClientEmailCc>(
   {
-    userId: { type: Schema.Types.ObjectId, ref: "User", required: true },
+    userId: { type: Schema.Types.ObjectId, ref: "User" },
     name: { type: String, required: true },
     email: { type: String, required: true },
   },
