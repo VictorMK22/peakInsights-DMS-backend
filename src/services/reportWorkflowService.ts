@@ -716,6 +716,13 @@ export async function reinstateMaPeriod(actor: Actor, periodId: string): Promise
 
 // ─── Submit for review ────────────────────────────────────────────
 
+/** Management Accounts can't go to the reviewer without their document. */
+const requiresAttachment = (s: Pick<IReportSubmission, "reportType">) =>
+  s.reportType === "management_accounts";
+
+const ATTACHMENT_REQUIRED_MESSAGE =
+  "Attach the Management Accounts document before submitting for review";
+
 export async function submitForReview(
   actor: Actor,
   id: string,
@@ -730,6 +737,9 @@ export async function submitForReview(
         ? "This report has already been submitted and is waiting for review"
         : "This report can no longer be submitted",
     );
+
+  if (requiresAttachment(s) && s.supportingFiles.length === 0)
+    throw new WorkflowError(400, ATTACHMENT_REQUIRED_MESSAGE, "ATTACHMENT_REQUIRED");
 
   const summary = (input.summary ?? s.summary ?? "").trim();
   if (summary.length < 10 && s.supportingFiles.length === 0)
@@ -760,7 +770,13 @@ export async function submitForReview(
   const revision = s.revision + 1;
   const wasReturned = s.status === "returned";
   const updated = await ReportSubmission.findOneAndUpdate(
-    { _id: s._id, status: { $in: ["draft", "returned"] }, revision: s.revision },
+    {
+      _id: s._id,
+      status: { $in: ["draft", "returned"] },
+      revision: s.revision,
+      // Guards against the last file being removed while this submit runs.
+      ...(requiresAttachment(s) ? { "supportingFiles.0": { $exists: true } } : {}),
+    },
     {
       $set: {
         status: "pending_review",
@@ -783,8 +799,17 @@ export async function submitForReview(
     },
     { new: true },
   );
-  if (!updated)
+  if (!updated) {
+    const latest = await ReportSubmission.findById(s._id).select("status supportingFiles");
+    if (
+      latest &&
+      ["draft", "returned"].includes(latest.status) &&
+      requiresAttachment(s) &&
+      latest.supportingFiles.length === 0
+    )
+      throw new WorkflowError(400, ATTACHMENT_REQUIRED_MESSAGE, "ATTACHMENT_REQUIRED");
     throw new WorkflowError(409, "This report was already submitted");
+  }
 
   await logReportEvent({
     submissionId: s._id,

@@ -94,10 +94,21 @@ beforeEach(async () => {
   } as any);
 });
 
+async function uploadSupporting(user: any, id: string, filename: string) {
+  const content = Buffer.from("fake spreadsheet " + "z".repeat(60));
+  const [p] = await wf.presignSupporting(A(user), id, [{ filename, mimeType: "application/octet-stream", size: content.length }]);
+  stored.set(p.fileKey, content);
+  return { fileKey: p.fileKey, filename, token: p.token, exp: p.exp };
+}
+
+/** Saves a draft WITH its MA document attached — an MA can't be submitted without one. */
+const draftWithFile = async (user: any, id: string, summary: string, filename = "October MAs.xlsx") =>
+  wf.saveDraft(A(user), id, { summary, uploads: [await uploadSupporting(user, id, filename)] });
+
 const submitDraft = async () => {
   fakeNow("2026-11-10T09:00:00");
   const r = await wf.openMaReport(A(prim), String(client._id), "2026-10");
-  await wf.saveDraft(A(prim), String(r._id), { summary: "October MAs prepared, reconciled and checked." });
+  await draftWithFile(prim, String(r._id), "October MAs prepared, reconciled and checked.");
   return wf.submitForReview(A(prim), String(r._id));
 };
 
@@ -307,7 +318,7 @@ describe("backend permissions", () => {
     fakeNow("2026-11-10T09:00:00");
     const r = await wf.openMaReport(A(sec), String(mine._id), "2026-10");
     expect(String(r.primaryAccountantId)).toBe(String(sup._id));
-    await wf.saveDraft(A(sec), String(r._id), { summary: "Sam prepared Emmanuel's client's October MAs." });
+    await draftWithFile(sec, String(r._id), "Sam prepared Emmanuel's client's October MAs.");
 
     const submitted = await wf.submitForReview(A(sec), String(r._id));
     expect(submitted.status).toBe("pending_review");
@@ -333,7 +344,7 @@ describe("backend permissions", () => {
     } as any);
     fakeNow("2026-11-10T09:00:00");
     const r = await wf.openMaReport(A(sup), String(mine._id), "2026-10");
-    await wf.saveDraft(A(sup), String(r._id), { summary: "Emmanuel started this report himself." });
+    await draftWithFile(sup, String(r._id), "Emmanuel started this report himself.");
     const d = await wf.getReportDetail(A(sup), String(r._id));
     expect(d.can).toMatchObject({ edit: true, submit: false });
     expect(d.submitBlockedReason).toMatch(/Sam Secondary/);
@@ -351,7 +362,7 @@ describe("backend permissions", () => {
     await User.updateOne({ _id: sup2._id }, { department: "Accounting" });
     fakeNow("2026-11-10T09:00:00");
     const r = await wf.openMaReport(A(sup), String(mine._id), "2026-10");
-    await wf.saveDraft(A(sup), String(r._id), { summary: "Emmanuel prepared and submitted this one." });
+    await draftWithFile(sup, String(r._id), "Emmanuel prepared and submitted this one.");
     const sub = await wf.submitForReview(A(sup), String(r._id));
     expect(sub.supervisorIds.map(String)).toEqual([String(sup2._id)]);
     await expect(wf.approveReport(A(sup), String(r._id))).rejects.toMatchObject({ statusCode: 403 }); // not his own submission
@@ -362,6 +373,34 @@ describe("backend permissions", () => {
     fakeNow("2026-11-10T09:00:00");
     const r = await wf.openMaReport(A(prim), String(client._id), "2026-10");
     await expect(wf.submitForReview(A(prim), String(r._id))).rejects.toMatchObject({ statusCode: 400 });
+  });
+
+  it("an MA is never sent to the reviewer without an attachment", async () => {
+    fakeNow("2026-11-10T09:00:00");
+    const r = await wf.openMaReport(A(prim), String(client._id), "2026-10");
+    await wf.saveDraft(A(prim), String(r._id), { summary: "October MAs prepared, reconciled and checked." });
+    await expect(wf.submitForReview(A(prim), String(r._id))).rejects.toMatchObject({ statusCode: 400, code: "ATTACHMENT_REQUIRED" });
+    const res = await request(app).post(`/api/reports/${r._id}/submit`).set("Authorization", `Bearer ${tok.prim}`).send({});
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe("ATTACHMENT_REQUIRED");
+    // Nothing moved: still a draft, nobody notified, no version recorded.
+    const still = await ReportSubmission.findById(r._id);
+    expect(still!.status).toBe("draft");
+    expect(still!.versions).toHaveLength(0);
+    expect(await Notification.countDocuments({ type: { $in: ["report_submitted", "report_submitted_ack"] } })).toBe(0);
+
+    // With the document attached it goes through.
+    await draftWithFile(prim, String(r._id), "October MAs prepared, reconciled and checked.");
+    expect((await wf.submitForReview(A(prim), String(r._id))).status).toBe("pending_review");
+  });
+
+  it("a returned MA can't be resubmitted once its attachments are all removed", async () => {
+    const s = await submitDraft();
+    await wf.returnForCorrections(A(sup), String(s._id), "Wrong workbook — replace it.");
+    const back = await ReportSubmission.findById(s._id);
+    for (const f of back!.supportingFiles) await wf.removeSupportingFile(A(prim), String(s._id), String(f._id));
+    await expect(wf.submitForReview(A(prim), String(s._id))).rejects.toMatchObject({ statusCode: 400, code: "ATTACHMENT_REQUIRED" });
+    expect((await ReportSubmission.findById(s._id))!.status).toBe("returned");
   });
 });
 
@@ -400,7 +439,7 @@ describe("monthly deadline monitoring & overdue alerts", () => {
     // Submit for review: alert MUST stay.
     fakeNow("2026-11-17T09:00:00");
     const r = await wf.openMaReport(A(prim), String(client._id), "2026-10");
-    await wf.saveDraft(A(prim), String(r._id), { summary: "October MAs complete and reconciled." });
+    await draftWithFile(prim, String(r._id), "October MAs complete and reconciled.");
     await wf.submitForReview(A(prim), String(r._id));
     alerts = await tracking.listActiveAlerts({ accountantId: String(prim._id) });
     expect(alerts).toHaveLength(1);
@@ -513,7 +552,7 @@ describe("deleting a started-but-not-submitted report", () => {
     const r = await wf.openMaReport(A(prim), String(client._id), "2026-10");
     const row = () => wf.listReports(A(prim), { scope: "mine" }).then((x) => x.find((y) => y._id === String(r._id))!);
     expect((await row()).canDelete).toBe(true);
-    await wf.saveDraft(A(prim), String(r._id), { summary: "October MAs prepared and checked." });
+    await draftWithFile(prim, String(r._id), "October MAs prepared and checked.");
     await wf.submitForReview(A(prim), String(r._id));
     expect((await row()).canDelete).toBe(false);
   });
@@ -549,13 +588,6 @@ describe("deleting a started-but-not-submitted report", () => {
 describe("deleting a SUBMITTED report (e.g. sent without its document)", () => {
   const delR = (id: string, token: string, body: object = {}) =>
     request(app).delete(`/api/reports/${id}`).set("Authorization", `Bearer ${token}`).send(body);
-
-  async function uploadSupporting(user: any, id: string, filename: string) {
-    const content = Buffer.from("fake spreadsheet " + "z".repeat(60));
-    const [p] = await wf.presignSupporting(A(user), id, [{ filename, mimeType: "application/octet-stream", size: content.length }]);
-    stored.set(p.fileKey, content);
-    return { fileKey: p.fileKey, filename, token: p.token, exp: p.exp };
-  }
 
   it("the accountant withdraws a wrong submission: it disappears, the month stays owed, and it can be sent again", async () => {
     fakeNow("2026-11-20T09:00:00"); // after the 15th
@@ -600,21 +632,21 @@ describe("deleting a SUBMITTED report (e.g. sent without its document)", () => {
     expect((await wf.submitForReview(A(prim), String(again._id))).status).toBe("pending_review");
   });
 
-  it("the supervisor deletes a submission that arrived without its document, and the primary accountant is told", async () => {
-    const s = await submitDraft(); // submitted with a summary only — no file
-    expect(s.supportingFiles).toHaveLength(0);
+  it("the supervisor deletes a submission that arrived with the wrong document, and the primary accountant is told", async () => {
+    const s = await submitDraft();
+    expect(s.supportingFiles).toHaveLength(1);
     const d = await wf.getReportDetail(A(sup), String(s._id));
     expect(d.can.delete).toBe(true);
     expect(d.can.deleteNeedsReason).toBe(true);
 
-    const res = await delR(String(s._id), tok.sup, { reason: "No attachment came with this submission." });
+    const res = await delR(String(s._id), tok.sup, { reason: "The wrong document came with this submission." });
     expect(res.status).toBe(200);
     expect(await ReportSubmission.findById(s._id)).toBeNull();
-    expect((await ReportAuditEvent.findOne({ action: "report_deleted" }))!.details).toMatchObject({ deletedBy: "supervisor", hadSupportingFiles: false });
+    expect((await ReportAuditEvent.findOne({ action: "report_deleted" }))!.details).toMatchObject({ deletedBy: "supervisor", hadSupportingFiles: true });
     expect(await Notification.countDocuments({ userId: sec._id, type: "report_deleted" })).toBe(0);
     for (const u of [prim]) {
       const n = await Notification.findOne({ userId: u._id, type: "report_deleted" });
-      expect(n!.message).toContain("No attachment came with this submission");
+      expect(n!.message).toContain("The wrong document came with this submission");
       expect((n!.meta as any).audience).toBe("accountant");
       expect((n!.meta as any).submissionId).toBeUndefined(); // the report is gone — no dead link
     }
@@ -654,7 +686,7 @@ describe("deleting a SUBMITTED report (e.g. sent without its document)", () => {
     expect(keys).toHaveLength(2);
 
     const r2 = await wf.openMaReport(A(prim), String(client._id), "2026-10");
-    await wf.saveDraft(A(prim), String(r2._id), { summary: "Fresh start on October." });
+    await draftWithFile(prim, String(r2._id), "Fresh start on October.");
     await wf.submitForReview(A(prim), String(r2._id));
     await wf.returnForCorrections(A(sup), String(r2._id), "Add the file.");
     expect((await delR(String(r2._id), tok.prim, { reason: "Withdrawing, redoing" })).status).toBe(200);
@@ -686,7 +718,7 @@ describe("deleting a SUBMITTED report (e.g. sent without its document)", () => {
     const own = await ClientModel.create({ name: "Emmanuel Client", email: "c@c.co.ke", company: "E", createdBy: ceo._id, assignedTo: [sup._id, sec._id], allocatedAccountant: sup._id, isSalesLead: false } as any);
     fakeNow("2026-11-12T09:00:00");
     const r = await wf.openMaReport(A(sec), String(own._id), "2026-10");
-    await wf.saveDraft(A(sec), String(r._id), { summary: "Secondary prepared October MAs." });
+    await draftWithFile(sec, String(r._id), "Secondary prepared October MAs.");
     await wf.submitForReview(A(sec), String(r._id));
     // sup is the client's Primary → he is a preparer of this report and may withdraw it too.
     expect((await wf.getReportDetail(A(sup), String(r._id))).can.delete).toBe(true);
@@ -847,7 +879,7 @@ describe("accountant performance", () => {
     await tracking.runMaDeadlineMonitor();
     fakeNow("2026-11-17T12:00:00"); // submitted 1.5 days late
     const r = await wf.openMaReport(A(prim), String(client._id), "2026-10");
-    await wf.saveDraft(A(prim), String(r._id), { summary: "October MAs complete and reconciled." });
+    await draftWithFile(prim, String(r._id), "October MAs complete and reconciled.");
     await wf.submitForReview(A(prim), String(r._id));
     fakeNow("2026-11-20T12:00:00"); // supervisor took 3 days
     await wf.approveReport(A(sup), String(r._id));
@@ -928,7 +960,7 @@ describe("CEO and accountant supervisors serve clients as accountants too", () =
   it("the CEO can prepare and submit; the supervisor on the same client reviews it", async () => {
     fakeNow("2026-11-10T09:00:00");
     const r = await wf.openMaReport(A(ceo), String(c2._id), "2026-10");
-    await wf.saveDraft(A(ceo), String(r._id), { summary: "CEO prepared these October MAs." });
+    await draftWithFile(ceo, String(r._id), "CEO prepared these October MAs.");
     const detail = await wf.getReportDetail(A(ceo), String(r._id));
     expect(detail.can).toMatchObject({ edit: true, submit: true, review: false });
     await wf.submitForReview(A(ceo), String(r._id));
