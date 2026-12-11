@@ -219,7 +219,9 @@ describe("return for corrections keeps history", () => {
     await expect(wf.returnForCorrections(A(sup), String(s._id), " ")).rejects.toMatchObject({ statusCode: 400 });
     const r = await wf.returnForCorrections(A(sup), String(s._id), "Bank rec is off by 4,200.");
     expect(r.status).toBe("returned");
-    expect(await Notification.countDocuments({ userId: { $in: [prim._id, sec._id] }, type: "report_returned" })).toBe(2);
+    // Only the primary accountant is notified — never the secondary.
+    expect(await Notification.countDocuments({ userId: prim._id, type: "report_returned" })).toBe(1);
+    expect(await Notification.countDocuments({ userId: sec._id, type: "report_returned" })).toBe(0);
     await wf.saveDraft(A(prim), String(s._id), { summary: "Fixed the bank reconciliation difference." });
     const again = await wf.submitForReview(A(prim), String(s._id));
     expect(again.status).toBe("pending_review");
@@ -376,16 +378,18 @@ describe("monthly deadline monitoring & overdue alerts", () => {
     fakeNow("2026-11-16T07:00:00");
     const m1 = await tracking.runMaDeadlineMonitor();
     expect(m1.alertsActive).toBe(1);
-    // Email goes to the PRIMARY accountant only; BOTH get the hub notification.
+    // Email AND hub notification go to the PRIMARY accountant only.
     expect(sendOverdue).toHaveBeenCalledTimes(1);
     expect(sendOverdue.mock.calls.map((c) => c[0])).toEqual(["pat@peak-insights.com"]);
-    expect(await Notification.countDocuments({ type: "ma_overdue" })).toBe(2);
+    expect(await Notification.countDocuments({ type: "ma_overdue" })).toBe(1);
+    expect(await Notification.countDocuments({ type: "ma_overdue", userId: prim._id })).toBe(1);
+    expect(await Notification.countDocuments({ type: "ma_overdue", userId: sec._id })).toBe(0);
 
     // Same day again → no duplicates.
     await tracking.runMaDeadlineMonitor();
     await tracking.runMaDeadlineMonitor();
     expect(sendOverdue).toHaveBeenCalledTimes(1);
-    expect(await Notification.countDocuments({ type: "ma_overdue" })).toBe(2);
+    expect(await Notification.countDocuments({ type: "ma_overdue" })).toBe(1);
 
     // Visible on the hub, with details.
     let alerts = await tracking.listActiveAlerts({ accountantId: String(sec._id) });
@@ -449,7 +453,7 @@ describe("monthly deadline monitoring & overdue alerts", () => {
       const m = await tracking.runMaDeadlineMonitor();
       expect(m.alertsActive).toBe(1);
       expect(sendOverdue).not.toHaveBeenCalled();
-      expect(await Notification.countDocuments({ type: "ma_overdue" })).toBe(2);
+      expect(await Notification.countDocuments({ type: "ma_overdue" })).toBe(1);
     } finally {
       delete process.env.MA_OVERDUE_EMAILS;
     }
@@ -582,9 +586,10 @@ describe("deleting a SUBMITTED report (e.g. sent without its document)", () => {
     expect(String(ev!.actorId)).toBe(String(prim._id));
     expect(ev!.details).toMatchObject({ statusWhenDeleted: "pending_review", deletedBy: "accountant", reason: expect.stringContaining("Wrong client"), fileNames: ["workings.xlsx"] });
 
-    // The supervisor's queue entry is gone and he is told why; the team too.
+    // The supervisor's queue entry is gone and he is told why. The primary
+    // deleted it himself, and the secondary is never notified.
     expect(await Notification.countDocuments({ userId: sup._id, type: "report_deleted" })).toBe(1);
-    expect(await Notification.countDocuments({ userId: sec._id, type: "report_deleted" })).toBe(1);
+    expect(await Notification.countDocuments({ userId: sec._id, type: "report_deleted" })).toBe(0);
     expect(await Notification.countDocuments({ userId: prim._id, type: "report_deleted" })).toBe(0); // not the actor
     expect((await wf.listReports(A(sup))).find((x) => x._id === String(s._id))).toBeUndefined();
 
@@ -595,7 +600,7 @@ describe("deleting a SUBMITTED report (e.g. sent without its document)", () => {
     expect((await wf.submitForReview(A(prim), String(again._id))).status).toBe("pending_review");
   });
 
-  it("the supervisor deletes a submission that arrived without its document, and the accountants are told", async () => {
+  it("the supervisor deletes a submission that arrived without its document, and the primary accountant is told", async () => {
     const s = await submitDraft(); // submitted with a summary only — no file
     expect(s.supportingFiles).toHaveLength(0);
     const d = await wf.getReportDetail(A(sup), String(s._id));
@@ -606,7 +611,8 @@ describe("deleting a SUBMITTED report (e.g. sent without its document)", () => {
     expect(res.status).toBe(200);
     expect(await ReportSubmission.findById(s._id)).toBeNull();
     expect((await ReportAuditEvent.findOne({ action: "report_deleted" }))!.details).toMatchObject({ deletedBy: "supervisor", hadSupportingFiles: false });
-    for (const u of [prim, sec]) {
+    expect(await Notification.countDocuments({ userId: sec._id, type: "report_deleted" })).toBe(0);
+    for (const u of [prim]) {
       const n = await Notification.findOne({ userId: u._id, type: "report_deleted" });
       expect(n!.message).toContain("No attachment came with this submission");
       expect((n!.meta as any).audience).toBe("accountant");
@@ -758,7 +764,8 @@ describe("marking a month's MAs as not required (e.g. test data)", () => {
     const ev = await ReportAuditEvent.findOne({ action: "period_exempted" });
     expect(String(ev!.actorId)).toBe(String(ceo._id));
     expect((ev!.details as any).reason).toMatch(/Test client/);
-    expect(await Notification.countDocuments({ type: "ma_period_exempted", userId: { $in: [prim._id, sec._id] } })).toBe(2);
+    expect(await Notification.countDocuments({ type: "ma_period_exempted", userId: prim._id })).toBe(1);
+    expect(await Notification.countDocuments({ type: "ma_period_exempted", userId: sec._id })).toBe(0);
 
     // The monitor no longer chases it; no one can start a report on it.
     sendOverdue.mockClear();

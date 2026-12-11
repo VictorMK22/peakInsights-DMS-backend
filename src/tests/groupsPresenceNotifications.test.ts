@@ -268,6 +268,37 @@ describe("won clients: CEO allocates an accountant", () => {
     expect(await Notification.countDocuments({ userId: acct.user._id, type: "client_allocated" })).toBe(1);
   });
 
+  it("notifies only the primary accountant — never a secondary", async () => {
+    const ceo = await createUserWithToken("ceo");
+    const sales = await createUserWithToken("sales_person");
+    const prim = await createUserWithToken("accountant");
+    const sec = await createUserWithToken("accountant");
+    const lead = await mkLead(sales.user._id, "won");
+
+    const ok = await request(app)
+      .post(`/api/clients/${lead._id}/allocate-accountant`)
+      .set(auth(ceo.token))
+      .send({
+        accountantIds: [String(prim.user._id), String(sec.user._id)],
+        primaryId: String(prim.user._id),
+      });
+    expect(ok.status).toBe(200);
+    expect(await Notification.countDocuments({ userId: prim.user._id, type: "client_allocated" })).toBe(1);
+    expect(await Notification.countDocuments({ userId: sec.user._id, type: "client_allocated" })).toBe(0);
+
+    // Swapping roles: the new primary is told; the old one (now secondary) is not.
+    const swap = await request(app)
+      .post(`/api/clients/${lead._id}/allocate-accountant`)
+      .set(auth(ceo.token))
+      .send({
+        accountantIds: [String(prim.user._id), String(sec.user._id)],
+        primaryId: String(sec.user._id),
+      });
+    expect(swap.status).toBe(200);
+    expect(await Notification.countDocuments({ userId: sec.user._id, type: "client_allocated" })).toBe(1);
+    expect(await Notification.countDocuments({ userId: prim.user._id, type: "client_allocated" })).toBe(1);
+  });
+
   it("rejects allocating a client that has not been won, or a non-accountant", async () => {
     const ceo = await createUserWithToken("ceo");
     const sales = await createUserWithToken("sales_person");

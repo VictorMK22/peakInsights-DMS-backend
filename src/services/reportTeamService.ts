@@ -238,6 +238,18 @@ export async function logReportEvent(e: {
   }
 }
 
+/**
+ * Who is notified about a client: its PRIMARY accountant only. Secondary
+ * accountants keep full access to the client and its work, but notifications
+ * (hub and email) relating to the client never go to them. Every
+ * client-related notification picks its recipients through this.
+ */
+export function clientNotificationRecipients(
+  primaryAccountantId: Types.ObjectId | string | null | undefined,
+): string[] {
+  return primaryAccountantId ? [String(primaryAccountantId)] : [];
+}
+
 /** In-app notification to each distinct user (skipping `exceptUserId`). */
 export async function notifyUsers(
   userIds: (Types.ObjectId | string)[],

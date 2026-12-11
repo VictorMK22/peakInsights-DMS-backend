@@ -1425,22 +1425,34 @@ export const assignClient = async (req: AuthRequest, res: Response) => {
       });
     }
 
-    // Tell each newly added accountant / supervisor — in the app and by
-    // email. (Done before responding so it isn't cut off on serverless.)
+    // Tell the client's PRIMARY accountant — in the app, and by email when
+    // newly put on the client — if they were just added or just became the
+    // primary. Secondary accountants are never notified about a client.
+    // (Done before responding so it isn't cut off on serverless.)
     if (!prospect) {
-      for (const id of newIds) {
-        if (id === req.user!.userId) continue;
+      const primaryId = client.allocatedAccountant?.toString();
+      const prevPrimary = current.allocatedAccountant?.toString();
+      const isNew = !!primaryId && newIds.includes(primaryId);
+      if (
+        primaryId &&
+        primaryId !== req.user!.userId &&
+        (isNew || primaryId !== prevPrimary)
+      ) {
         try {
           await createNotification(
-            id,
-            `You have been allocated a new client: ${clientLabel(client)}`,
+            primaryId,
+            isNew
+              ? `You have been allocated a new client: ${clientLabel(client)}`
+              : `You are now the primary accountant for ${clientLabel(client)}`,
             "client_allocated",
             { clientId: String(client._id) },
           );
         } catch (err) {
           console.error("❌ client_allocated notify failed:", err);
         }
-        const person = found.find((f) => String(f._id) === id);
+        const person = isNew
+          ? found.find((f) => String(f._id) === primaryId)
+          : undefined;
         if (person)
           await emailAssignee(person, req.user!.userId, [
             { id: String(client._id), name: clientLabel(client) },
@@ -1554,7 +1566,10 @@ export const bulkAssignClients = async (req: AuthRequest, res: Response) => {
     ];
     const staying = new Set(await servingOnly(everyoneOnClients, supervisorIds));
     const ops: mongoose.AnyBulkWriteOperation<any>[] = [];
+    // Only each client's PRIMARY accountant is notified: when newly put on
+    // the client, or when someone already on it becomes its primary.
     const newlyAssigned = new Map<string, { id: string; name: string }[]>();
+    const newlyPrimary = new Map<string, { id: string; name: string }[]>();
     const bulkAudit: { id: mongoose.Types.ObjectId; name?: string; added: string[] }[] = [];
     let alreadyAssigned = 0;
 
@@ -1594,12 +1609,20 @@ export const bulkAssignClients = async (req: AuthRequest, res: Response) => {
           update: { $set },
         },
       });
-      for (const id of added) {
-        newlyAssigned.set(id, [
-          ...(newlyAssigned.get(id) ?? []),
-          { id: String(c._id), name: clientLabel(c) },
+      const clientPrimary = needsAllocation
+        ? (keep[0] ?? primaryId)
+        : String(c.allocatedAccountant);
+      const entry = { id: String(c._id), name: clientLabel(c) };
+      if (added.includes(clientPrimary))
+        newlyAssigned.set(clientPrimary, [
+          ...(newlyAssigned.get(clientPrimary) ?? []),
+          entry,
         ]);
-      }
+      else if (needsAllocation)
+        newlyPrimary.set(clientPrimary, [
+          ...(newlyPrimary.get(clientPrimary) ?? []),
+          entry,
+        ]);
     }
 
     if (ops.length > 0) await ClientModel.bulkWrite(ops);
@@ -1623,6 +1646,21 @@ export const bulkAssignClients = async (req: AuthRequest, res: Response) => {
       // ...and one email per person, listing the clients they were given.
       const person = people.find((u) => String(u._id) === userId);
       if (person) await emailAssignee(person, req.user!.userId, assigned);
+    }
+    for (const [userId, promoted] of newlyPrimary) {
+      if (userId === req.user!.userId) continue;
+      try {
+        await createNotification(
+          userId,
+          promoted.length === 1
+            ? `You are now the primary accountant for ${promoted[0].name}`
+            : `You are now the primary accountant for ${promoted.length} clients`,
+          "client_allocated",
+          promoted.length === 1 ? { clientId: promoted[0].id } : undefined,
+        );
+      } catch (err) {
+        console.error("❌ client_allocated notify failed:", err);
+      }
     }
 
     for (const a of bulkAudit) {
@@ -1859,13 +1897,15 @@ export const allocateAccountant = async (req: AuthRequest, res: Response) => {
       .map((id) => people.find((p) => String(p._id) === id)?.name)
       .filter(Boolean) as string[];
 
-    // Tell each newly added accountant, and the sales person who won the client.
+    // Tell the primary accountant (if newly added or newly primary) and the
+    // sales person who won the client. Secondary accountants are never
+    // notified about a client.
     try {
       for (const id of added) {
-        if (id === req.user!.userId) continue;
+        if (id === req.user!.userId || id !== primary) continue;
         await createNotification(
           id,
-          `You have been allocated a new client: ${clientLabel(client)} (as ${id === primary ? "primary" : "secondary"} accountant)`,
+          `You have been allocated a new client: ${clientLabel(client)} (as primary accountant)`,
           "client_allocated",
           { clientId: String(client._id) },
         );
@@ -1875,16 +1915,16 @@ export const allocateAccountant = async (req: AuthRequest, res: Response) => {
             { id: String(client._id), name: clientLabel(client) },
           ]);
       }
-      // Someone who stays on the client but moves between primary and
-      // secondary is told too.
-      for (const id of team) {
-        if (added.includes(id) || id === req.user!.userId) continue;
-        const wasPrimary = id === previous;
-        const isPrimary = id === primary;
-        if (wasPrimary === isPrimary) continue;
+      // Someone already on the client who has just become its primary is
+      // told too.
+      if (
+        primaryChanged &&
+        !added.includes(primary) &&
+        primary !== req.user!.userId
+      ) {
         await createNotification(
-          id,
-          `You are now the ${isPrimary ? "primary" : "secondary"} accountant for ${clientLabel(client)}`,
+          primary,
+          `You are now the primary accountant for ${clientLabel(client)}`,
           "client_allocated",
           { clientId: String(client._id) },
         );

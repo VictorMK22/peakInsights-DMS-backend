@@ -21,6 +21,7 @@ import {
   resolveClientTeam,
   logReportEvent,
   notifyUsers,
+  clientNotificationRecipients,
 } from "./reportTeamService";
 import { sendMaOverdueEmail } from "./emailService";
 
@@ -557,10 +558,8 @@ async function notifyOverdue(
     if ((today - lastDay) / 86_400_000 < REMINDER_EVERY_DAYS)
       return { sent: 0, skipped: 1 };
   }
-  const recipientIds = [
-    ...(p.primaryAccountantId ? [p.primaryAccountantId] : []),
-    ...(p.secondaryAccountantIds ?? []),
-  ];
+  // Only the primary accountant is notified; secondaries never are.
+  const recipientIds = clientNotificationRecipients(p.primaryAccountantId);
   if (!recipientIds.length) return { sent: 0, skipped: 0 };
 
   const kind = p.notifications.length === 0 ? "overdue_initial" : "overdue_reminder";
@@ -586,8 +585,8 @@ async function notifyOverdue(
     audience: "accountant",
   });
 
-  // Emails go to the primary accountant only (secondaries still get the hub
-  // notification above). MA_OVERDUE_EMAILS=off turns overdue emails off.
+  // The email goes to the primary accountant too. MA_OVERDUE_EMAILS=off turns
+  // overdue emails off (the hub notification above still goes out).
   const emailIds =
     overdueEmailMode() === "primary" && p.primaryAccountantId
       ? [p.primaryAccountantId]

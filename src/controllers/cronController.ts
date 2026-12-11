@@ -297,8 +297,9 @@ export const runSalesWeeklyReport = async (_req: Request, res: Response) => {
  * POST /api/cron/ma-deadlines — call once a day (e.g. 06:00 EAT) or more often;
  * it is idempotent. Creates the month's Management Accounts tracking rows,
  * flags MAs still unsent after the 15th (Africa/Nairobi), keeps the hub
- * alerts in step with the review workflow and notifies BOTH assigned
- * accountants — once per day at most, with reminders spaced out.
+ * alerts in step with the review workflow and notifies the client's PRIMARY
+ * accountant (never secondaries) — once per day at most, with reminders
+ * spaced out.
  * It needs no one to open a dashboard. Responds 500 if any client failed (the
  * rest are still processed) so the scheduler/alerts notice.
  */

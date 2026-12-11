@@ -22,6 +22,7 @@ import {
   getCeoSender,
   logReportEvent,
   notifyUsers,
+  clientNotificationRecipients,
   userNames,
 } from "./reportTeamService";
 import {
@@ -187,10 +188,9 @@ const reportLabel = (s: IReportSubmission) =>
     ? "Management Accounts"
     : (s.reportTypeLabel ?? "Report");
 
-const accountantIds = (s: IReportSubmission): Id[] => [
-  s.primaryAccountantId,
-  ...s.secondaryAccountantIds,
-];
+/** Notifications about a report go to the client's primary accountant only. */
+const notifyAccountantIds = (s: IReportSubmission): Id[] =>
+  clientNotificationRecipients(s.primaryAccountantId);
 
 const baseMeta = (s: IReportSubmission, audience: "accountant" | "supervisor") => ({
   submissionId: String(s._id),
@@ -584,8 +584,8 @@ export async function deleteReport(
   };
   const name = who?.name ?? "A colleague";
   if (asPreparer) {
-    // Supervisors: the submission has left their queue. Colleagues on the
-    // client's team: their shared report is gone.
+    // Supervisors: the submission has left their queue. The client's primary
+    // accountant (unless they deleted it): the report is gone.
     await Promise.all([
       notifyUsers(
         removed.supervisorIds,
@@ -595,7 +595,7 @@ export async function deleteReport(
         actor.userId,
       ),
       notifyUsers(
-        accountantIds(removed),
+        notifyAccountantIds(removed),
         `${name} deleted the submitted report ${label}: ${reason.slice(0, 160)}`,
         "report_deleted",
         { ...meta, audience: "accountant" },
@@ -604,7 +604,7 @@ export async function deleteReport(
     ]);
   } else {
     await notifyUsers(
-      accountantIds(removed),
+      notifyAccountantIds(removed),
       `${name} deleted the submitted report ${label}: ${reason.slice(0, 160)}. Please prepare it again, attach the supporting document and resubmit.`,
       "report_deleted",
       { ...meta, audience: "accountant" },
@@ -676,7 +676,7 @@ export async function exemptMaPeriod(
   });
   const who = await User.findById(actor.userId).select("name").lean();
   await notifyUsers(
-    [period.primaryAccountantId, ...period.secondaryAccountantIds].filter(Boolean) as Id[],
+    clientNotificationRecipients(period.primaryAccountantId),
     `${who?.name ?? "A manager"} marked the ${period.periodLabel} Management Accounts for ${clientLabel(client)} as not required: ${why.slice(0, 160)}`,
     "ma_period_exempted",
     { clientId: String(period.clientId), periodKey: period.periodKey, audience: "accountant" },
@@ -706,7 +706,7 @@ export async function reinstateMaPeriod(actor: Actor, periodId: string): Promise
     actorId: actor.userId,
   });
   await notifyUsers(
-    [period.primaryAccountantId, ...period.secondaryAccountantIds].filter(Boolean) as Id[],
+    clientNotificationRecipients(period.primaryAccountantId),
     `The ${period.periodLabel} Management Accounts for ${clientLabel(client)} are required again.`,
     "ma_period_exempted",
     { clientId: String(period.clientId), periodKey: period.periodKey, audience: "accountant" },
@@ -805,7 +805,7 @@ export async function submitForReview(
       baseMeta(updated, "supervisor"),
     ),
     notifyUsers(
-      accountantIds(updated),
+      notifyAccountantIds(updated),
       `Submitted for review: ${label}`,
       "report_submitted_ack",
       baseMeta(updated, "accountant"),
@@ -854,7 +854,7 @@ export async function returnForCorrections(
   if (updated.maPeriodId) await syncMaPeriod(updated.maPeriodId, now, actor.userId);
   const client = await loadClient(s.clientId);
   await notifyUsers(
-    accountantIds(updated),
+    notifyAccountantIds(updated),
     `Returned for corrections: ${reportLabel(updated)} – ${clientLabel(client)} – ${updated.periodLabel}. ${text.slice(0, 160)}`,
     "report_returned",
     baseMeta(updated, "accountant"),
@@ -901,7 +901,7 @@ export async function approveReport(
   if (updated.maPeriodId) await syncMaPeriod(updated.maPeriodId, now, actor.userId);
   const client = await loadClient(s.clientId);
   await notifyUsers(
-    accountantIds(updated),
+    notifyAccountantIds(updated),
     `Approved: ${reportLabel(updated)} – ${clientLabel(client)} – ${updated.periodLabel}. It is awaiting delivery to the client.`,
     "report_approved",
     baseMeta(updated, "accountant"),
@@ -962,7 +962,7 @@ export async function reopenReport(
   if (updated.maPeriodId) await syncMaPeriod(updated.maPeriodId, now, actor.userId);
   const client = await loadClient(s.clientId);
   await notifyUsers(
-    accountantIds(updated),
+    notifyAccountantIds(updated),
     `Re-opened for corrections: ${reportLabel(updated)} – ${clientLabel(client)} – ${updated.periodLabel}. ${text.slice(0, 160)}`,
     "report_returned",
     baseMeta(updated, "accountant"),
@@ -1376,7 +1376,7 @@ export async function sendReportToClient(
   });
   if (updated.maPeriodId) await syncMaPeriod(updated.maPeriodId, sentAt, actor.userId);
   await notifyUsers(
-    accountantIds(updated),
+    notifyAccountantIds(updated),
     `Sent to client: ${reportLabel(updated)} – ${clientLabel(client)} – ${updated.periodLabel}`,
     "report_sent",
     baseMeta(updated, "accountant"),
