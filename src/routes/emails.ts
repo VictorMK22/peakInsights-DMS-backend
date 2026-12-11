@@ -27,6 +27,11 @@ import {
 } from "../controllers/scheduledEmailController";
 import { emailUpload } from "../middleware/emailUpload";
 
+import {
+  previewUpload,
+  previewLocalAttachment,
+} from "../controllers/localPreviewController";
+
 const router = Router();
 router.use(authenticate);
 
@@ -34,6 +39,7 @@ router.post("/", emailUpload, sendEmailDirect);
 router.get("/contacts", getEmailContacts);
 router.get("/attachments/limits", getAttachmentLimits);
 router.post("/attachments/presign", presignAttachmentUploads);
+router.post("/attachments/preview", previewUpload, previewLocalAttachment);
 router.get("/broadcast/audience", getBroadcastAudience);
 router.post("/broadcast", emailUpload, sendBroadcast);
 router.post("/group", emailUpload, sendToSelected);

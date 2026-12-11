@@ -13,6 +13,7 @@ export interface IClientEmailAttachment {
   fileKey: string; // stored UUID filename on disk (see middleware/upload.ts)
   size: number;
   mimeType: string;
+  contentId?: string; // set for images embedded in the body
 }
 
 // A company team member copied on an email. Stored as a snapshot (not just an
@@ -51,6 +52,8 @@ export interface IClientEmail extends Document {
   // (e.g. several teammates Cc'd) under a DIFFERENT provider message id each, so
   // externalMessageId alone can't stop it being logged once per mailbox.
   dedupeKey?: string;
+  attachmentsBackfillVersion?: number;
+  attachmentBackfillAttempts?: number;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -61,6 +64,7 @@ const ClientEmailAttachmentSchema = new Schema<IClientEmailAttachment>(
     fileKey: { type: String, required: true },
     size: { type: Number, required: true },
     mimeType: { type: String, required: true },
+    contentId: { type: String },
   },
   { _id: false },
 );
@@ -104,6 +108,8 @@ const ClientEmailSchema = new Schema<IClientEmail>(
     externalMessageId: { type: String, index: true, sparse: true },
     syncedFromUserId: { type: Schema.Types.ObjectId, ref: "User" },
     dedupeKey: { type: String },
+    attachmentsBackfillVersion: { type: Number },
+    attachmentBackfillAttempts: { type: Number },
   },
   { timestamps: true },
 );

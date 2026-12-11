@@ -1,3 +1,4 @@
+import { stripLeakedMarkup } from "../utils/leakedMarkup";
 import crypto from "crypto";
 import path from "path";
 import { v4 as uuid } from "uuid";
@@ -149,6 +150,7 @@ export function resolveCidImages(
   body: string,
   attachments: IEmailAttachment[] = [],
 ): string {
+  body = stripLeakedMarkup(body);
   if (!body || !bodyHasInlineImageRefs(body)) return body;
 
   const byCid = new Map<string, string>();

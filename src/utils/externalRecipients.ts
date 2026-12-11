@@ -1,3 +1,4 @@
+import { stripLeakedMarkup } from "./leakedMarkup";
 import { EmailLog } from "../models/EmailLog";
 import { User } from "../models/User";
 
@@ -178,7 +179,7 @@ const decodeEntities = (s: string) =>
     .replace(/&amp;/gi, "&");
 
 /** Email bodies from synced mailboxes are HTML; outgoing text is plain. */
-export function emailBodyToText(body: string): string {
+function toText(body: string): string {
   if (!body) return "";
   if (!/<\/?[a-z][\s\S]*?>/i.test(body)) return body;
   return decodeEntities(
@@ -191,6 +192,11 @@ export function emailBodyToText(body: string): string {
     .replace(/[ \t]+\n/g, "\n")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
+}
+
+export function emailBodyToText(body: string): string {
+  // Run after conversion too: decoding entities can bring tags back.
+  return stripLeakedMarkup(toText(stripLeakedMarkup(body)));
 }
 
 export const FORWARD_NOTE_MAX = 2000;

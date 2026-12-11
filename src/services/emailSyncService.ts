@@ -477,6 +477,7 @@ async function syncOneMailbox(
       accountId,
       targets,
       staffByEmail,
+      clientByEmail,
       opts.backfillUntil,
     );
     attachmentsRestored = bf.restored;
@@ -518,7 +519,8 @@ async function syncOneMailbox(
 // 5: re-run — the lookup only matched the old pair-based dedupe key, so emails
 //    stored under the message-level key were skipped even though the mailbox
 //    was marked complete
-const BACKFILL_VERSION = 5;
+// 6: client emails are now repaired too (they were skipped before)
+const BACKFILL_VERSION = 6;
 const BACKFILL_WINDOW_MS = 90 * 24 * 60 * 60 * 1000;
 const BACKFILL_MAX_FILLED_PER_RUN = 25;
 const BACKFILL_TIME_BUDGET_MS = 25_000; // leave headroom under the serverless limit
@@ -531,6 +533,7 @@ async function backfillInternalAttachments(
   accountId: string,
   targets: { folderId: string; direction: "inbound" | "outbound" }[],
   staffByEmail: Map<string, unknown>,
+  clientByEmail: Map<string, unknown>,
   hardDeadline?: number, // when many mailboxes sync in one run, the run-wide cutoff
 ): Promise<{ restored: number; pending: boolean }> {
   if ((integration.attachmentBackfillVersion ?? 0) >= BACKFILL_VERSION)
@@ -572,7 +575,26 @@ async function backfillInternalAttachments(
         const counterpart = extractCounterpartEmail(
           target.direction === "inbound" ? msg.fromAddress : msg.toAddress,
         );
-        if (!staffByEmail.has(counterpart)) continue; // client mail is handled elsewhere
+        if (clientByEmail.has(counterpart)) {
+          if (
+            stats.filled + stats.failed >= BACKFILL_MAX_FILLED_PER_RUN ||
+            Date.now() > deadline
+          ) {
+            finished = false;
+            break outer;
+          }
+          const result = await repairClientEmailImages(
+            accessToken,
+            accountId,
+            target.folderId,
+            msg,
+          );
+          if (result !== "skipped") stats[result]++;
+          // A failure must be retried, so don't mark the mailbox complete yet.
+          if (result === "failed") finished = false;
+          continue;
+        }
+        if (!staffByEmail.has(counterpart)) continue;
 
         const log = await EmailLog.findOne({
           // Emails are stored under the message-level key; only older rows
@@ -669,6 +691,65 @@ async function backfillInternalAttachments(
   );
   if (finished) integration.attachmentBackfillVersion = BACKFILL_VERSION;
   return { restored: stats.filled, pending: !finished };
+}
+
+/** Fetches the embedded images of an already-synced client email that still shows broken ones. */
+async function repairClientEmailImages(
+  accessToken: string,
+  accountId: string,
+  folderId: string,
+  msg: ZohoMessageSummary,
+): Promise<"filled" | "empty" | "failed" | "skipped"> {
+  const email = await ClientEmailModel.findOne({
+    externalMessageId: msg.messageId,
+    attachmentsBackfillVersion: { $ne: BACKFILL_VERSION },
+  })
+    .select("body attachments attachmentBackfillAttempts")
+    .lean();
+  if (!email) return "skipped";
+  const existing = (email.attachments ?? []) as any[];
+  if (!hasUnresolvedInlineImages(email.body, existing)) return "skipped";
+
+  try {
+    const fetched = await fetchAttachments(
+      accessToken,
+      accountId,
+      folderId,
+      msg,
+      email.body,
+      { inlineOnly: existing.length > 0 },
+    );
+    const merged = existing.map((a) => ({ ...a }));
+    for (const file of fetched) {
+      // Images stored before contentId was kept: label them instead of duplicating.
+      const same = merged.find(
+        (a) => !a.contentId && a.filename === file.filename && a.size === file.size,
+      );
+      if (same) same.contentId = file.contentId;
+      else merged.push(file);
+    }
+    await ClientEmailModel.updateOne(
+      { _id: email._id },
+      { $set: { attachments: merged, attachmentsBackfillVersion: BACKFILL_VERSION } },
+    );
+    return fetched.length ? "filled" : "empty";
+  } catch (err: any) {
+    const attempts = (email.attachmentBackfillAttempts ?? 0) + 1;
+    await ClientEmailModel.updateOne(
+      { _id: email._id },
+      {
+        attachmentBackfillAttempts: attempts,
+        ...(attempts >= BACKFILL_MAX_ATTEMPTS
+          ? { attachmentsBackfillVersion: BACKFILL_VERSION }
+          : {}),
+      },
+    );
+    console.error(
+      `Zoho backfill: images failed for client email "${msg.subject}" (attempt ${attempts}):`,
+      err?.response?.status ?? err?.message ?? err,
+    );
+    return "failed";
+  }
 }
 
 async function syncClientMessage(

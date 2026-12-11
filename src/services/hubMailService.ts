@@ -47,7 +47,13 @@ export async function findHubOriginal(opts: {
       $gte: new Date(opts.whenMs - WINDOW_MS),
       $lte: new Date(opts.whenMs + WINDOW_MS),
     },
-    $or: [{ receiverId: opts.ownerId }, { ccIds: opts.ownerId }],
+    $or: [
+      { receiverId: opts.ownerId },
+      { ccIds: opts.ownerId },
+      // Replies that went to the shared address reached everyone in the group,
+      // including people the row doesn't list.
+      { "externalRecipient.email": getDefaultFromAddress().toLowerCase() },
+    ],
   } as any)
     .populate("senderId", "name")
     .sort({ createdAt: -1 })

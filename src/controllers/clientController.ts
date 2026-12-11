@@ -14,6 +14,10 @@ import {
   sendDirectUserEmail,
 } from "../services/emailService";
 import { getLocalFileUrl } from "../middleware/upload";
+import {
+  presentAttachments,
+  resolveCidImages,
+} from "../services/emailAttachmentService";
 import { withAuthorFallback } from "../services/departedStaffService";
 import { createNotification } from "../services/notificationService";
 import { notifyCeoOfSalesActivity } from "../utils/notifyCeo";
@@ -2090,7 +2094,11 @@ export const getClientEmails = async (req: AuthRequest, res: Response) => {
         emails: emails.map((e) =>
           withAuthorFallback({
             ...e,
-            attachments: withSignedAttachmentUrls(e.attachments),
+            // Swap cid: / Zoho-only image links for signed URLs on the way out.
+            body: resolveCidImages(e.body, e.attachments as any),
+            attachments: presentAttachments(e.attachments as any, e.body).map(
+              (a, i) => ({ ...e.attachments[i], ...a, _id: e.attachments[i].fileKey }),
+            ),
           }),
         ),
       },

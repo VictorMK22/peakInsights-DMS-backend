@@ -40,6 +40,8 @@ async function main() {
 
   const copies: any[] = await raw
     .find({ source: "external_sync", "externalSender.email": hub })
+    // Oldest first, so a conversation is moved before the replies to it.
+    .sort({ createdAt: 1 })
     .toArray();
   let fixed = 0;
   let unmatched = 0;
