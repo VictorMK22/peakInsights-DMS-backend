@@ -1,5 +1,11 @@
 import axios from "axios";
 
+// Every Zoho call goes through this instance so a stalled Zoho API fails
+// after 15 s instead of hanging the whole serverless invocation.
+const zohoHttp = axios.create({ timeout: 15_000 });
+// Attachment / inline-image downloads can be larger — allow a bit longer.
+const DOWNLOAD_TIMEOUT_MS = 30_000;
+
 // ═════════════════════════════════════════════════════════════════
 // ZOHO MAIL API CLIENT
 // ═════════════════════════════════════════════════════════════════
@@ -55,7 +61,7 @@ interface TokenResponse {
 export async function exchangeCodeForTokens(
   code: string,
 ): Promise<TokenResponse> {
-  const res = await axios.post(
+  const res = await zohoHttp.post(
     `https://${ACCOUNTS_DOMAIN}/oauth/v2/token`,
     null,
     {
@@ -74,7 +80,7 @@ export async function exchangeCodeForTokens(
 export async function refreshZohoAccessToken(
   refreshToken: string,
 ): Promise<TokenResponse> {
-  const res = await axios.post(
+  const res = await zohoHttp.post(
     `https://${ACCOUNTS_DOMAIN}/oauth/v2/token`,
     null,
     {
@@ -97,7 +103,7 @@ const authHeader = (accessToken: string) => ({
 export async function fetchZohoAccount(
   accessToken: string,
 ): Promise<{ accountId: string; emailAddress: string }> {
-  const res = await axios.get(`https://${MAIL_API_DOMAIN}/api/accounts`, {
+  const res = await zohoHttp.get(`https://${MAIL_API_DOMAIN}/api/accounts`, {
     headers: authHeader(accessToken),
   });
   const account = res.data?.data?.[0];
@@ -122,7 +128,7 @@ export async function listFolders(
   accessToken: string,
   accountId: string,
 ): Promise<ZohoFolder[]> {
-  const res = await axios.get(
+  const res = await zohoHttp.get(
     `https://${MAIL_API_DOMAIN}/api/accounts/${accountId}/folders`,
     { headers: authHeader(accessToken) },
   );
@@ -175,7 +181,7 @@ export async function listMessages(
   limit = 50,
   start = 1, // 1-based offset, for paging back through older mail
 ): Promise<ZohoMessageSummary[]> {
-  const res = await axios.get(
+  const res = await zohoHttp.get(
     `https://${MAIL_API_DOMAIN}/api/accounts/${accountId}/messages/view`,
     {
       headers: authHeader(accessToken),
@@ -214,7 +220,7 @@ export async function getMessageContent(
   folderId: string,
   messageId: string,
 ): Promise<string> {
-  const res = await axios.get(
+  const res = await zohoHttp.get(
     `https://${MAIL_API_DOMAIN}/api/accounts/${accountId}/folders/${folderId}/messages/${messageId}/content`,
     { headers: authHeader(accessToken) },
   );
@@ -262,7 +268,7 @@ export async function listMessageAttachments(
   // includeInline defaults to FALSE in Zoho's API: without it, images embedded
   // in the body (email signatures, pasted pictures) are simply not returned,
   // so they were never stored and showed up as broken images.
-  const res = await axios.get(
+  const res = await zohoHttp.get(
     `https://${MAIL_API_DOMAIN}/api/accounts/${accountId}/folders/${folderId}/messages/${messageId}/attachmentinfo`,
     { headers: authHeader(accessToken), params: { includeInline: true } },
   );
@@ -309,9 +315,9 @@ export async function downloadAttachment(
   messageId: string,
   attachmentId: string,
 ): Promise<Buffer> {
-  const res = await axios.get(
+  const res = await zohoHttp.get(
     `https://${MAIL_API_DOMAIN}/api/accounts/${accountId}/folders/${folderId}/messages/${messageId}/attachments/${attachmentId}`,
-    { headers: authHeader(accessToken), responseType: "arraybuffer" },
+    { headers: authHeader(accessToken), responseType: "arraybuffer", timeout: DOWNLOAD_TIMEOUT_MS },
   );
   return Buffer.from(res.data);
 }
@@ -329,12 +335,13 @@ export async function downloadInlineImage(
   contentId: string,
   fileName?: string,
 ): Promise<Buffer> {
-  const res = await axios.get(
+  const res = await zohoHttp.get(
     `https://${MAIL_API_DOMAIN}/api/accounts/${accountId}/folders/${folderId}/messages/${messageId}/inline`,
     {
       headers: authHeader(accessToken),
       params: { contentId, ...(fileName ? { fileName } : {}) },
       responseType: "arraybuffer",
+      timeout: DOWNLOAD_TIMEOUT_MS,
     },
   );
   return Buffer.from(res.data);

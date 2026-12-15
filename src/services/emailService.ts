@@ -172,6 +172,19 @@ function splitRecipients(to: string): string | string[] {
     .filter(Boolean);
 }
 
+/** The Resend SDK has no request timeout; without this a stalled call hangs the function. */
+const SEND_TIMEOUT_MS = 20_000;
+function withSendTimeout<T>(p: Promise<T>): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error("Email provider did not respond in time")),
+      SEND_TIMEOUT_MS,
+    );
+  });
+  return Promise.race([p, timeout]).finally(() => clearTimeout(timer));
+}
+
 /** Send a single email. Never throws unless `throwOnError` — logs on failure. */
 async function send(
   to: string,
@@ -216,7 +229,8 @@ async function send(
 
   try {
     // The Resend SDK reports API failures through `error` instead of throwing.
-    const { data, error } = await client.emails.send(
+    const { data, error } = await withSendTimeout(
+      client.emails.send(
       {
       from: buildFrom(opts?.fromName, opts?.fromAddress),
       // Callers may pass several recipients as one comma-separated string
@@ -237,6 +251,7 @@ async function send(
       })),
       },
       opts?.idempotencyKey ? { idempotencyKey: opts.idempotencyKey } : undefined,
+      ),
     );
 
     if (error) {

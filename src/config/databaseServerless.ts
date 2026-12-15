@@ -56,7 +56,12 @@ export async function connectDatabaseServerless(): Promise<typeof mongoose> {
         // connection, so a smaller per-instance pool avoids
         // collectively exceeding MongoDB's own connection cap
         serverSelectionTimeoutMS: 5000,
-        socketTimeoutMS: 45000,
+        // Keep these BELOW the browser's 30 s request timeout, so a dead pooled
+        // connection fails fast (and the error is reported) instead of hanging
+        // until the client gives up with "server is taking too long".
+        socketTimeoutMS: 20000,
+        connectTimeoutMS: 10000,
+        maxIdleTimeMS: 30000,
       })
       .then(async (m) => {
         console.log("✅ MongoDB connected (serverless)");
