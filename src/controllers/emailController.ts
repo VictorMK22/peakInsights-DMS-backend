@@ -248,10 +248,10 @@ export const sendEmailDirect = async (
     let inheritedCcIds: string[] = [];
 
     if (parentId) {
-      if (bodyToExternal || bodyCcExternal.length) {
+      if (bodyToExternal) {
         return bail(
           400,
-          "A reply goes to the people already on the conversation. Start a new email (or forward) to include someone outside the hub",
+          "A reply goes to the people already on the conversation. Add outside people in Cc instead",
         );
       }
       if (!mongoose.Types.ObjectId.isValid(String(parentId))) {
@@ -338,6 +338,10 @@ export const sendEmailDirect = async (
         senderEmail: sender?.email,
       });
       if (problem) return bail(400, problem);
+      // On a reply the To address comes from the thread, so check it here.
+      if (receiverExternal && bodyCcExternal.includes(receiverExternal.email.toLowerCase())) {
+        return bail(400, "That address already receives this email");
+      }
       const limited = await checkExternalRateLimit(senderId);
       if (limited) return bail(429, limited);
     }
