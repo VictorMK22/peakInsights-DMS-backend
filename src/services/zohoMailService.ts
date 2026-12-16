@@ -1,4 +1,5 @@
 import axios from "axios";
+import { parseTokenResponse } from "./zohoCalendarService";
 
 // Every Zoho call goes through this instance so a stalled Zoho API fails
 // after 15 s instead of hanging the whole serverless invocation.
@@ -74,7 +75,7 @@ export async function exchangeCodeForTokens(
       },
     },
   );
-  return res.data;
+  return parseTokenResponse(res.data);
 }
 
 export async function refreshZohoAccessToken(
@@ -92,7 +93,7 @@ export async function refreshZohoAccessToken(
       },
     },
   );
-  return res.data;
+  return parseTokenResponse(res.data);
 }
 
 const authHeader = (accessToken: string) => ({
