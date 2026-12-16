@@ -283,7 +283,7 @@ function wrap(title: string, body: string): string {
       <table width="600" cellpadding="0" cellspacing="0"
              style="background:#fff;border-radius:12px;overflow:hidden;box-shadow:0 1px 4px rgba(0,0,0,.08);">
         <tr>
-          <td align="center" style="background:#ffffff;padding:28px 32px 18px;border-bottom:4px solid #7c3aed;">
+          <td align="center" style="background:#ffffff;padding:28px 32px 18px;border-bottom:4px solid #d4a017;">
             <img src="${LOGO_URL}" alt="PeakInsights" width="190"
                  style="display:block;margin:0 auto;width:190px;max-width:100%;height:auto;border:0;" />
             <p style="margin:10px 0 0;font-size:13px;font-weight:600;letter-spacing:.6px;color:#475569;text-align:center;">Business Operations Hub</p>
