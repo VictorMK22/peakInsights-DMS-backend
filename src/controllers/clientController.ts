@@ -27,6 +27,7 @@ import { getAccountantSupervisorIds } from "../utils/accountantSupervisors";
 import mongoose, { PipelineStage } from "mongoose";
 import { logClientActivity } from "../utils/clientAudit";
 import { loadMailAttachments } from "../services/emailAttachmentService";
+import { copyObjectInS3 } from "../services/s3Storage";
 import { reportDeliveryFailure } from "../services/errorReportService";
 import { clientLabel } from "../utils/clientLabel";
 import {
@@ -2243,7 +2244,27 @@ export const sendClientEmail = async (req: AuthRequest, res: Response) => {
     );
     if (!client) return res.status(404).json({ success: false });
     const addresses = allClientAddresses(client);
-    if (addresses.length === 0)
+
+    // ── Forward: the email being forwarded (same client only) ──────────
+    const forwardOfId =
+      typeof req.body?.forwardOf === "string" ? req.body.forwardOf.trim() : "";
+    const isForward = forwardOfId !== "";
+    if (isForward && !mongoose.Types.ObjectId.isValid(forwardOfId))
+      return res
+        .status(400)
+        .json({ success: false, message: "Invalid email to forward" });
+    const original = isForward
+      ? await ClientEmailModel.findOne({
+          _id: forwardOfId,
+          clientId: req.params.id,
+        })
+      : null;
+    if (isForward && !original)
+      return res
+        .status(404)
+        .json({ success: false, message: "Email to forward not found" });
+
+    if (addresses.length === 0 && !isForward)
       return res
         .status(400)
         .json({ success: false, message: "Client has no email address" });
@@ -2262,9 +2283,55 @@ export const sendClientEmail = async (req: AuthRequest, res: Response) => {
         success: false,
         message: "One or more recipients are not email addresses of this client",
       });
-    const recipients = requestedTo.length
-      ? requestedTo
-      : [(addresses.find((a) => a.primary) ?? addresses[0]).email];
+
+    // Forward only: company team members can be on the To line as well. Like
+    // Cc, they are chosen by id (never free-typed), so this still can't be
+    // used to mail arbitrary outside addresses.
+    const toUserRequested = isForward
+      ? [...new Set(parseIdList(req.body?.toUserIds))].filter(
+          (id) => id !== req.user!.userId,
+        )
+      : [];
+    if (toUserRequested.some((id) => !mongoose.Types.ObjectId.isValid(id)))
+      return res
+        .status(400)
+        .json({ success: false, message: "Invalid team member" });
+    if (toUserRequested.length > MAX_CLIENT_EMAIL_CC)
+      return res.status(400).json({
+        success: false,
+        message: `You can forward to at most ${MAX_CLIENT_EMAIL_CC} team members`,
+      });
+    const toUsers = toUserRequested.length
+      ? await User.find({
+          _id: { $in: toUserRequested },
+          isActive: true,
+          email: { $exists: true, $ne: "" },
+        })
+          .select("name email")
+          .lean()
+      : [];
+    if (toUsers.length !== toUserRequested.length)
+      return res.status(400).json({
+        success: false,
+        message:
+          "One or more team members are no longer active or have no email address",
+      });
+    const staffToEmails = toUsers.map((u) => String(u.email).toLowerCase());
+
+    // A forward never falls back to the client's main address: if the user
+    // only picked team members, the client must not be mailed.
+    const clientRecipients =
+      requestedTo.length || isForward
+        ? requestedTo
+        : [(addresses.find((a) => a.primary) ?? addresses[0]).email];
+    const recipients = [
+      ...clientRecipients,
+      ...staffToEmails.filter((e) => !clientRecipients.includes(e)),
+    ];
+    if (recipients.length === 0)
+      return res
+        .status(400)
+        .json({ success: false, message: "Choose at least one recipient" });
     const toLine = recipients.join(", ");
 
     // Cc'd client addresses: same rule as To, and never listed twice.
@@ -2332,12 +2399,43 @@ export const sendClientEmail = async (req: AuthRequest, res: Response) => {
 
     const uploadedFiles =
       (req.files as Express.Multer.File[] | undefined) ?? [];
-    const attachments: IClientEmailAttachment[] = uploadedFiles.map((f) => ({
-      filename: f.originalname,
-      fileKey: f.filename,
-      size: f.size,
-      mimeType: f.mimetype,
-    }));
+    // Forward: carry the original's files. Each one is copied inside S3 so this
+    // email owns its copy (deleting the original can't break the forward).
+    // `forwardAttachmentKeys` = the files the sender kept; omitted = all.
+    let carried: IClientEmailAttachment[] = [];
+    if (original) {
+      const wanted =
+        req.body?.forwardAttachmentKeys === undefined
+          ? null
+          : new Set(parseIdList(req.body.forwardAttachmentKeys));
+      const source = (original.attachments ?? []).filter(
+        (a) => !wanted || wanted.has(a.fileKey),
+      );
+      const copies = await Promise.all(
+        source.map(async (a) => ({ a, key: await copyObjectInS3(a.fileKey) })),
+      );
+      const failed = copies.find((c) => !c.key);
+      if (failed)
+        return res.status(502).json({
+          success: false,
+          message: `Couldn't copy the attachment "${failed.a.filename}". Nothing was sent.`,
+        });
+      carried = copies.map(({ a, key }) => ({
+        filename: a.filename,
+        fileKey: key as string,
+        size: a.size,
+        mimeType: a.mimeType,
+      }));
+    }
+    const attachments: IClientEmailAttachment[] = [
+      ...carried,
+      ...uploadedFiles.map((f) => ({
+        filename: f.originalname,
+        fileKey: f.filename,
+        size: f.size,
+        mimeType: f.mimetype,
+      })),
+    ];
 
     // Store in DB first (so it shows immediately even if email delivery lags)
     const record = await ClientEmailModel.create({
@@ -2365,12 +2463,15 @@ export const sendClientEmail = async (req: AuthRequest, res: Response) => {
         body: body.trim(),
         fromName: sender?.name ?? "Account Manager",
         fromEmail: sender?.email,
-        attachments: uploadedFiles.map((f) => ({
-          filename: f.originalname,
-          // memoryStorage (Vercel) has no f.path — send the buffer
-          content: f.buffer,
-          contentType: f.mimetype,
-        })),
+        attachments: [
+          ...(await loadMailAttachments(carried as any)),
+          ...uploadedFiles.map((f) => ({
+            filename: f.originalname,
+            // memoryStorage (Vercel) has no f.path — send the buffer
+            content: f.buffer,
+            contentType: f.mimetype,
+          })),
+        ],
       });
     } catch (mailErr) {
       console.error("Client email delivery failed (record saved):", mailErr);
@@ -2392,8 +2493,8 @@ export const sendClientEmail = async (req: AuthRequest, res: Response) => {
       clientName: client.name,
       category: "email",
       action: record.status === "failed" ? "email_failed" : "email_sent",
-      summary: `${record.status === "failed" ? "Failed to send" : "Sent"} email "${record.subject}" to ${toLine}`,
-      details: { subject: record.subject, to: recipients, cc: cc.map((c) => c.email), attachments: attachments.length },
+      summary: `${record.status === "failed" ? "Failed to " + (isForward ? "forward" : "send") : isForward ? "Forwarded" : "Sent"} email "${record.subject}" to ${toLine}`,
+      details: { subject: record.subject, to: recipients, cc: cc.map((c) => c.email), attachments: attachments.length, ...(isForward ? { forwardOf: forwardOfId } : {}) },
     });
     const populated = await record.populate(
       "authorId",
