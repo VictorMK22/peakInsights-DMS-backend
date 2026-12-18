@@ -40,7 +40,7 @@ import {
   isAccountantSupervisor,
   supervisedAccountantIds,
   accountingStaffIds,
-  resolveClientTeam,
+  resolveClientTeams,
 } from "../services/reportTeamService";
 import { currentReportingPeriod, isPeriodKey } from "../utils/maDeadlines";
 
@@ -316,12 +316,14 @@ export const myClients = handle(async (req, res) => {
   })
     .sort({ name: 1 })
     .limit(1000);
+  const teams = await resolveClientTeams(rows);
   const mine: { id: string; name: string }[] = [];
   for (const c of rows) {
-    const t = await resolveClientTeam(c);
+    const t = teams.get(String(c._id));
     if (
-      String(t.primary?._id) === a.userId ||
-      t.secondaries.some((x) => String(x._id) === a.userId)
+      t &&
+      (String(t.primary?._id) === a.userId ||
+        t.secondaries.some((x) => String(x._id) === a.userId))
     )
       mine.push({ id: String(c._id), name: c.name });
   }

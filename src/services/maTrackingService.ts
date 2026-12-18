@@ -19,6 +19,8 @@ import {
 } from "../utils/maDeadlines";
 import {
   resolveClientTeam,
+  resolveClientTeams,
+  ClientTeam,
   logReportEvent,
   notifyUsers,
   clientNotificationRecipients,
@@ -100,9 +102,8 @@ export async function ensureMaPeriod(
   }
 }
 
-/** Until the report is under way the accountable team follows the client's current assignment. */
-async function refreshTeam(period: IMaPeriod, client: IClient): Promise<void> {
-  const team = await resolveClientTeam(client);
+/** Copies the team onto the period row; returns true when something changed. */
+function applyTeam(period: IMaPeriod, team: ClientTeam): boolean {
   const primary = team.primary?._id;
   const sec = team.secondaries.map((s) => s._id);
   const changed =
@@ -112,8 +113,66 @@ async function refreshTeam(period: IMaPeriod, client: IClient): Promise<void> {
   if (changed) {
     period.primaryAccountantId = primary;
     period.secondaryAccountantIds = sec;
-    await period.save();
   }
+  return changed;
+}
+
+/** Until the report is under way the accountable team follows the client's current assignment. */
+async function refreshTeam(period: IMaPeriod, client: IClient): Promise<void> {
+  if (applyTeam(period, await resolveClientTeam(client))) await period.save();
+}
+
+/**
+ * Bulk form of ensureMaPeriod: one lookup for every existing row, one team
+ * lookup for all clients, and only the missing / changed rows are written.
+ * Keyed by String(client._id).
+ */
+export async function ensureMaPeriods(
+  clients: IClient[],
+  periodKey: string,
+  teams?: Map<string, ClientTeam>,
+): Promise<Map<string, IMaPeriod>> {
+  const out = new Map<string, IMaPeriod>();
+  if (!clients.length) return out;
+  const teamOf = teams ?? (await resolveClientTeams(clients));
+
+  const existing = await MaPeriod.find({
+    clientId: { $in: clients.map((c) => c._id) },
+    periodKey,
+  });
+  for (const e of existing) out.set(String(e.clientId), e);
+
+  const dirty: IMaPeriod[] = [];
+  for (const [cid, row] of out) {
+    const team = teamOf.get(cid);
+    if (!row.submissionId && team && applyTeam(row, team)) dirty.push(row);
+  }
+  await Promise.all(dirty.map((r) => r.save()));
+
+  await Promise.all(
+    clients
+      .filter((c) => !out.has(String(c._id)))
+      .map(async (c) => {
+        const team = teamOf.get(String(c._id)) ?? { primary: null, secondaries: [] };
+        try {
+          const row = await MaPeriod.create({
+            clientId: c._id,
+            periodKey,
+            periodLabel: periodLabelOf(periodKey),
+            deadline: deadlineFor(periodKey),
+            primaryAccountantId: team.primary?._id,
+            secondaryAccountantIds: team.secondaries.map((s) => s._id),
+          });
+          out.set(String(c._id), row);
+        } catch (err: any) {
+          if (err?.code !== 11000) throw err;
+          // Another request created it first.
+          const row = await MaPeriod.findOne({ clientId: c._id, periodKey });
+          if (row) out.set(String(c._id), row);
+        }
+      }),
+  );
+  return out;
 }
 
 /**
@@ -395,17 +454,20 @@ export async function listMyMaPeriods(
     ...MA_CLIENT_FILTER,
     $or: [{ assignedTo: userId }, { allocatedAccountant: userId }],
   });
-  const mine: IMaPeriod[] = [];
-  for (const c of clients) {
-    if (!clientOwesPeriod(c, periodKey)) continue;
-    const team = await resolveClientTeam(c);
-    const involved =
-      String(team.primary?._id) === userId ||
-      team.secondaries.some((x) => String(x._id) === userId);
-    if (!involved) continue;
-    const row = await ensureMaPeriod(c, periodKey);
-    if (!row.exempt) mine.push(row);
-  }
+  const owed = clients.filter((c) => clientOwesPeriod(c, periodKey));
+  const teams = await resolveClientTeams(owed);
+  const involvedClients = owed.filter((c) => {
+    const team = teams.get(String(c._id));
+    return (
+      !!team &&
+      (String(team.primary?._id) === userId ||
+        team.secondaries.some((x) => String(x._id) === userId))
+    );
+  });
+  const rows = await ensureMaPeriods(involvedClients, periodKey, teams);
+  const mine: IMaPeriod[] = involvedClients
+    .map((c) => rows.get(String(c._id)))
+    .filter((r): r is IMaPeriod => !!r && !r.exempt);
   const earlier = await MaPeriod.find({
     sentAt: null,
     exempt: { $ne: true },

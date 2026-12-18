@@ -38,27 +38,18 @@ export interface ClientTeam {
  * screens allow). Sales people on `assignedTo` never count, and the CEO only
  * counts when allocated as the primary.
  */
-export async function resolveClientTeam(
-  client: Pick<IClient, "assignedTo" | "allocatedAccountant">,
-): Promise<ClientTeam> {
-  const ids = [
-    ...(client.assignedTo ?? []).map((i) => String(i)),
-    ...(client.allocatedAccountant ? [String(client.allocatedAccountant)] : []),
-  ];
-  if (ids.length === 0) return { primary: null, secondaries: [] };
+type TeamInput = Pick<IClient, "assignedTo" | "allocatedAccountant">;
+type TeamUser = PersonLite & { isActive: boolean };
 
-  const supervisorIds = await getAccountantSupervisorIds();
-  const users = (await User.find({
-    _id: { $in: [...new Set(ids)] },
-    isActive: true,
-  })
-    .select(LITE)
-    .lean()) as unknown as (PersonLite & { isActive: boolean })[];
-  const byId = new Map(users.map((u) => [String(u._id), u]));
-
+/** Pure derivation of a client's team from already-loaded users. */
+function deriveTeam(
+  client: TeamInput,
+  byId: Map<string, TeamUser>,
+  supervisorIds: Set<string>,
+): ClientTeam {
   const accountantsInOrder = (client.assignedTo ?? [])
     .map((i) => byId.get(String(i)))
-    .filter((u): u is PersonLite & { isActive: boolean } => !!u)
+    .filter((u): u is TeamUser => !!u)
     .filter(
       (u) =>
         u.role === "accountant" ||
@@ -74,6 +65,57 @@ export async function resolveClientTeam(
     (u) => !primary || String(u._id) !== String(primary._id),
   );
   return { primary, secondaries };
+}
+
+const teamUserIds = (client: TeamInput): string[] => [
+  ...(client.assignedTo ?? []).map((i) => String(i)),
+  ...(client.allocatedAccountant ? [String(client.allocatedAccountant)] : []),
+];
+
+export async function resolveClientTeam(client: TeamInput): Promise<ClientTeam> {
+  const ids = teamUserIds(client);
+  if (ids.length === 0) return { primary: null, secondaries: [] };
+
+  const [supervisorIds, users] = await Promise.all([
+    getAccountantSupervisorIds(),
+    User.find({ _id: { $in: [...new Set(ids)] }, isActive: true })
+      .select(LITE)
+      .lean() as unknown as Promise<TeamUser[]>,
+  ]);
+  const byId = new Map(users.map((u) => [String(u._id), u]));
+  return deriveTeam(client, byId, supervisorIds);
+}
+
+/**
+ * Same result as calling resolveClientTeam for each client, but with a fixed
+ * number of queries however many clients there are (the supervisor lookup and
+ * the user lookup run once). Keyed by String(client._id).
+ */
+export async function resolveClientTeams(
+  clients: (TeamInput & { _id: Types.ObjectId | string })[],
+): Promise<Map<string, ClientTeam>> {
+  const out = new Map<string, ClientTeam>();
+  const allIds = [...new Set(clients.flatMap(teamUserIds))];
+  if (allIds.length === 0) {
+    for (const c of clients) out.set(String(c._id), { primary: null, secondaries: [] });
+    return out;
+  }
+  const [supervisorIds, users] = await Promise.all([
+    getAccountantSupervisorIds(),
+    User.find({ _id: { $in: allIds }, isActive: true })
+      .select(LITE)
+      .lean() as unknown as Promise<TeamUser[]>,
+  ]);
+  const byId = new Map(users.map((u) => [String(u._id), u]));
+  for (const c of clients) {
+    out.set(
+      String(c._id),
+      teamUserIds(c).length
+        ? deriveTeam(c, byId, supervisorIds)
+        : { primary: null, secondaries: [] },
+    );
+  }
+  return out;
 }
 
 /** Does this user serve the client as its primary or secondary accountant? */
